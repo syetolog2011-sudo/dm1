@@ -1,0 +1,2389 @@
+-- Danzler Market v11.0 / configurable AFK, training helper, free multiplier guard and live statistics.
+local env=type(getgenv)=="function" and getgenv() or _G
+if type(env.DanzlerMarketStop)=="function" then pcall(env.DanzlerMarketStop) end
+local player=game.Players.LocalPlayer
+local pg=player:WaitForChild("PlayerGui")
+local old=pg:FindFirstChild("DanzlerMarket")
+if old then old:Destroy() end
+local market=game:GetService("ReplicatedStorage").EggGame.Remotes.Market
+local hs=game:GetService("HttpService")
+local path="DanzlerMarketV3.json"
+local data=type(env.DanzlerMarketData)=="table" and env.DanzlerMarketData or {}
+if type(readfile)=="function" then
+    local ok,d=pcall(function() return hs:JSONDecode(readfile(path)) end)
+    if ok and type(d)=="table" then data=d end
+end
+local history=type(data.history)=="table" and data.history or {}
+local saved=type(data.settings)=="table" and data.settings or {}
+local resaleRecords=type(data.resaleRecords)=="table" and data.resaleRecords or {}
+local resaleEnabled=saved.resaleEnabled=="1"
+local afkEnabled=saved.afkEnabled=="1"
+local afkMinutes=tonumber(saved.afkMinutes) or 8
+if afkMinutes~=afkMinutes or afkMinutes<1 or afkMinutes>10 or afkMinutes%1~=0 then afkMinutes=8 end
+local farmEnabled=false
+local statsRefreshRequested=false
+local sessionStats={started=nil,petBuys=0,eggBuys=0,fruitBuys=0,spent=0,listed=0,marketCount=nil,marketAt=nil,listMs=0,buyMs=0,bonusClicks=0,chops=0,jumps=0}
+local oldResaleEnabled=saved.oldResaleEnabled=="1"
+local protectEnabled=saved.protectEnabled~="0"
+local boxes,links={},{}
+local alive,running,busy=true,false,false
+local mode="idle"
+local runGeneration=0
+local activeSaleWorkers=0
+local function on(signal,fn)
+    local c=signal:Connect(fn);links[#links+1]=c;return c
+end
+local function new(class,parent,props)
+    local o=Instance.new(class)
+    for k,v in pairs(props) do o[k]=v end
+    o.Parent=parent;return o
+end
+local uiTheme={
+    espEnabled=false,
+    base=Color3.fromRGB(16,19,28),surface=Color3.fromRGB(23,28,40),
+    card=Color3.fromRGB(31,37,51),field=Color3.fromRGB(18,23,34),
+    line=Color3.fromRGB(65,74,96),text=Color3.fromRGB(233,238,248),
+    muted=Color3.fromRGB(157,171,195),accent=Color3.fromRGB(119,96,221),
+    accentSoft=Color3.fromRGB(65,55,111),green=Color3.fromRGB(47,183,143),
+    red=Color3.fromRGB(206,74,99)
+}
+local function glass(o,alpha,stroke)
+    -- Matte, opaque surfaces: no white gradient bleed across catalog cards.
+    o.BackgroundTransparency=0
+    if stroke then new("UIStroke",o,{Color=uiTheme.line,Transparency=0.22,Thickness=1,ApplyStrokeMode=Enum.ApplyStrokeMode.Border}) end
+end
+local guiParent=pg
+if type(gethui)=="function" then
+    local ok,h=pcall(gethui)
+    if ok and typeof(h)=="Instance" then guiParent=h end
+end
+local okGUI,gui=pcall(function()
+    return new("ScreenGui",guiParent,{Name="DanzlerMarket",ResetOnSpawn=false,DisplayOrder=990})
+end)
+if not okGUI then gui=new("ScreenGui",pg,{Name="DanzlerMarket",ResetOnSpawn=false,DisplayOrder=990}) end
+local panel=new("Frame",gui,{Size=UDim2.fromOffset(500,672),Position=UDim2.new(0.5,-250,0.5,-336),BackgroundColor3=uiTheme.base,BorderSizePixel=0})
+new("UICorner",panel,{CornerRadius=UDim.new(0,16)})
+glass(panel,0.06,true)
+uiTheme.panelScale=new("UIScale",panel,{Scale=1})
+uiTheme.pageViewport=new("ScrollingFrame",panel,{Position=UDim2.fromOffset(10,112),Size=UDim2.fromOffset(480,350),CanvasSize=UDim2.fromOffset(0,350),ScrollBarThickness=0,ScrollingEnabled=false,BackgroundTransparency=1,BorderSizePixel=0,ClipsDescendants=true})
+local header=new("Frame",panel,{Position=UDim2.fromOffset(8,8),Size=UDim2.fromOffset(484,61),BackgroundColor3=uiTheme.surface,BorderSizePixel=0})
+new("UICorner",header,{CornerRadius=UDim.new(0,12)});glass(header,0.10,true)
+local function label(s,x,y,w,h)
+    return new("TextLabel",panel,{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),BackgroundTransparency=1,Text=s,TextColor3=uiTheme.text,TextSize=14,Font=Enum.Font.Gotham,TextWrapped=true,TextXAlignment=Enum.TextXAlignment.Left})
+end
+local function box(key,d,x,y,w)
+    local b=new("TextBox",panel,{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,26),Text=type(saved[key])=="string" and saved[key] or d,ClearTextOnFocus=false,BackgroundColor3=uiTheme.field,TextColor3=Color3.new(1,1,1),Font=Enum.Font.Gotham,TextSize=14,BorderSizePixel=0})
+    new("UICorner",b,{CornerRadius=UDim.new(0,7)});glass(b,0.06,true)
+    boxes[key]=b;return b
+end
+local title=label("Danzler Market  /  11.0",20,12,265,28)
+title.Font=Enum.Font.GothamBold
+title.TextSize=17
+title.Active=true
+local indicator=label("",285,12,155,28)
+indicator.Font=Enum.Font.GothamBold;indicator.TextSize=12
+indicator.TextXAlignment=Enum.TextXAlignment.Right
+local balanceText=label("",18,42,132,23)
+local profitText=label("Заработок: 0 P",151,42,183,23)
+profitText.Font=Enum.Font.GothamBold
+profitText.TextSize=13
+local sessionStartBalance=nil
+balanceText.TextColor3=Color3.fromRGB(112,235,198)
+local function bodyPage()
+    local p=new("Frame",uiTheme.pageViewport,{Position=UDim2.fromOffset(0,0),Size=UDim2.fromOffset(480,350),BackgroundColor3=uiTheme.surface,BorderSizePixel=0,Visible=false})
+    new("UICorner",p,{CornerRadius=UDim.new(0,12)});glass(p,0.10,true);return p
+end
+local petPage,settingsPage,resalePage=bodyPage(),bodyPage(),bodyPage()
+petPage.Visible=true
+local currentPage="Pet"
+local function pageLabel(parent,s,x,y,w,h)
+    local l=label(s,x,y,w,h);l.Parent=parent;return l
+end
+local function pageBox(parent,key,d,x,y,w)
+    local b=box(key,d,x,y,w);b.Parent=parent;return b
+end
+local section=pageLabel(petPage,"Максимальная цена P  •  0 = выключено",12,5,456,22)
+section.TextColor3=Color3.fromRGB(167,180,210);section.Font=Enum.Font.GothamBold
+local tiers={"Common","Uncommon","Rare","Epic","Legendary","Mythic","Secret","Supreme","Celestial","Cosmic"}
+local names={"Обычный","Необычный","Редкий","Эпический","Легендарный","Мифический","Секрет","Высший","Небесный","Космический"}
+local short={"Обыч","Необыч","Редк","Эпик","Легенд","Миф","Секрет","Высш","Небесн","Космос"}
+local rarityColors={{199,210,223},{120,219,151},{102,173,253},{177,137,255},{250,198,89},{248,120,109},{244,130,222},{163,246,126},{164,164,255},{101,220,244}}
+local shortName={}
+for i,t in ipairs(tiers) do
+    local x=10+((i-1)%2)*233
+    local y=31+math.floor((i-1)/2)*42
+    local tile=new("Frame",petPage,{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(227,37),BackgroundColor3=uiTheme.card,BorderSizePixel=0})
+    new("UICorner",tile,{CornerRadius=UDim.new(0,8)});glass(tile,0.10,true)
+    local rgb=rarityColors[i]
+    local strip=new("Frame",tile,{Position=UDim2.fromOffset(4,6),Size=UDim2.fromOffset(4,25),BackgroundColor3=Color3.fromRGB(rgb[1],rgb[2],rgb[3]),BorderSizePixel=0})
+    new("UICorner",strip,{CornerRadius=UDim.new(1,0)})
+    local l=pageLabel(tile,names[i],14,5,123,27)
+    l.TextColor3=Color3.fromRGB(rgb[1],rgb[2],rgb[3]);l.Font=Enum.Font.GothamBold
+    pageBox(tile,t,t=="Secret" and "23" or "0",141,5,80)
+    shortName[t]=short[i]
+end
+local function field(parent,key,s,d,x,y)
+    pageLabel(parent,s,x,y,128,26);pageBox(parent,key,d,x+128,y,100)
+end
+field(petPage,"giant","Giant минимум %","0",12,246)
+pageLabel(petPage,"Любые имена и мутации",253,246,214,26)
+local settingsTitle=pageLabel(settingsPage,"Общие настройки покупки",12,9,456,28)
+settingsTitle.Font=Enum.Font.GothamBold;settingsTitle.TextSize=17
+field(settingsPage,"reserve","Резерв P","5",12,49)
+field(settingsPage,"budget","Бюджет (0 = все)","0",246,49)
+field(settingsPage,"limit","Лимит (0 = все)","0",12,91)
+field(settingsPage,"pages","Страниц (0 = все)","0",246,91)
+field(settingsPage,"delay","Пауза запросов","0.8",12,133)
+field(settingsPage,"batch","Покупок за ответ","0",246,133)
+pageLabel(settingsPage,"0 = без лимита. AFK и ESP можно включать отдельно.",12,211,456,27)
+field(settingsPage,"afkMinutes","AFK, минут 1–10",tostring(afkMinutes),12,244)
+boxes.afkMinutes.Text=tostring(afkMinutes)
+
+local farmStatus=pageLabel(settingsPage,"Автофарм выключен",12,315,456,29)
+farmStatus.TextSize=12;farmStatus.TextColor3=Color3.fromRGB(145,198,222)
+if saved.marketV7~="1" then boxes.pages.Text="0";boxes.batch.Text="0" end
+if saved.fastV91~="1" then boxes.pages.Text="2";boxes.delay.Text="0.8" end
+-- Upgrade the old one-shot default to continuous trading.
+if saved.continuousV101~="1" and resaleEnabled and boxes.budget.Text=="23" then boxes.budget.Text="0" end
+local resaleTitle=pageLabel(resalePage,"Автопродажа",12,5,456,29)
+resaleTitle.Font=Enum.Font.GothamBold;resaleTitle.TextSize=17
+field(resalePage,"resaleCheapMax","Покупка до P","15",12,76)
+field(resalePage,"resaleCheapPrice","Продажа за P","25",246,76)
+field(resalePage,"resaleCosmicPrice","Cosmic за P","280",12,115)
+field(resalePage,"resaleWait","Перевыставл. сек","60",246,115)
+field(resalePage,"resaleStock","Старых макс.","30",12,154)
+field(resalePage,"resaleSlots","Мест (до 10)","10",246,154)
+pageLabel(resalePage,"Не продавать при доходе от",12,229,212,26)
+pageBox(resalePage,"protectAmount","1",226,229,83)
+pageLabel(resalePage,"Доход неизвестен — питомец остаётся в инвентаре.",12,261,456,25)
+pageLabel(resalePage,"Waiting проверяется каждые 3 покупки или при простое.",12,287,456,19).TextSize=12
+local resaleStatus=pageLabel(resalePage,"Очередь: 0",12,307,456,37)
+resaleStatus.TextColor3=Color3.fromRGB(112,235,198)
+local units={"K","M","B","T","Qa","Qi","Sx","Sp","Oc","No","Dc","Ud","Dd","Td"}
+local unitValues={}
+for i,u in ipairs(units) do unitValues[u]=10^(3*i) end
+local unitChoice=unitValues[saved.incomeUnit] and saved.incomeUnit or "T"
+local protectUnit=unitValues[saved.protectUnit] and saved.protectUnit or "Sx"
+local oldAmount=tonumber((tostring(saved.incomeAmount or "0"):gsub(",","."))) or 0
+local incomeEnabled=saved.incomeEnabled=="1" or (saved.incomeEnabled==nil and oldAmount>0)
+local incomePriority=saved.incomePriority=="1"
+local function incomeButton(parent,s,x,y,w,h,z)
+    local b=new("TextButton",parent,{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),Text=s,BackgroundColor3=uiTheme.card,TextColor3=Color3.new(1,1,1),TextSize=14,Font=Enum.Font.GothamBold,BorderSizePixel=0,ZIndex=z or 2})
+    new("UICorner",b,{CornerRadius=UDim.new(0,8)});glass(b,0.07,true)
+    return b
+end
+uiTheme.switchParts={}
+function uiTheme.setSwitch(b,enabled)
+    local parts=uiTheme.switchParts[b]
+    if not parts then
+        local z=b.ZIndex or 2
+        local track=new("Frame",b,{Position=UDim2.new(1,-39,0.5,-8),Size=UDim2.fromOffset(30,16),BackgroundColor3=uiTheme.field,BorderSizePixel=0,Active=false,ZIndex=z+1})
+        new("UICorner",track,{CornerRadius=UDim.new(1,0)})
+        local knob=new("Frame",track,{Position=UDim2.fromOffset(2,2),Size=UDim2.fromOffset(12,12),BackgroundColor3=uiTheme.muted,BorderSizePixel=0,Active=false,ZIndex=z+2})
+        new("UICorner",knob,{CornerRadius=UDim.new(1,0)})
+        new("UIPadding",b,{PaddingLeft=UDim.new(0,10),PaddingRight=UDim.new(0,43)})
+        b.TextXAlignment=Enum.TextXAlignment.Left;b.TextSize=12
+        parts={track=track,knob=knob};uiTheme.switchParts[b]=parts
+    end
+    b.BackgroundColor3=uiTheme.card
+    parts.track.BackgroundColor3=enabled and uiTheme.green or uiTheme.field
+    parts.knob.BackgroundColor3=enabled and uiTheme.text or uiTheme.muted
+    parts.knob.Position=UDim2.fromOffset(enabled and 16 or 2,2)
+end
+uiTheme.menuCollapsed=false
+uiTheme.collapseButton=incomeButton(panel,"−",446,10,34,28,5)
+uiTheme.collapseButton.BackgroundColor3=uiTheme.field;uiTheme.collapseButton.TextSize=20
+uiTheme.openButton=incomeButton(gui,"DM",8,0,48,34,45)
+uiTheme.openButton.Position=UDim2.new(0,8,0.5,-17);uiTheme.openButton.Visible=false
+uiTheme.openButton.BackgroundColor3=uiTheme.accent
+function uiTheme.setMenuCollapsed(value)
+    uiTheme.menuCollapsed=value;panel.Visible=not value;uiTheme.openButton.Visible=value
+end
+on(uiTheme.collapseButton.Activated,function() uiTheme.setMenuCollapsed(true) end)
+on(uiTheme.openButton.Activated,function() uiTheme.setMenuCollapsed(false) end)
+local afkButton=incomeButton(panel,"",340,42,140,23)
+local fastPreset=incomeButton(settingsPage,"Быстрый режим: 2 страницы / 0.8 с",12,177,456,32)
+local farmToggle=incomeButton(settingsPage,"Автофарм: ВЫКЛ",12,281,456,29)
+uiTheme.espToggle=incomeButton(settingsPage,"ESP игроков: ВЫКЛ",246,244,222,26)
+local incomeToggle=incomeButton(petPage,"",12,280,228,30)
+local incomeSummary=pageLabel(petPage,"",12,319,290,26)
+local incomeSettings=incomeButton(petPage,"Настроить доход",300,319,168,26)
+local incomeOverlay=new("Frame",panel,{Size=UDim2.new(1,0,1,0),BackgroundColor3=Color3.new(0,0,0),BackgroundTransparency=0.3,BorderSizePixel=0,ZIndex=20,Active=true,Visible=false})
+local incomePopup=new("Frame",incomeOverlay,{Position=UDim2.new(0.5,-236,0.5,-155),Size=UDim2.fromOffset(472,310),BackgroundColor3=uiTheme.surface,BorderSizePixel=0,ZIndex=21,Active=true})
+new("UICorner",incomePopup,{CornerRadius=UDim.new(0,14)})
+local function popupLabel(s,x,y,w,h)
+    local l=label(s,x,y,w,h);l.Parent=incomePopup;l.ZIndex=22;return l
+end
+local incomeTitle=popupLabel("Фильтр по доходу питомца",16,12,440,28)
+incomeTitle.Font=Enum.Font.GothamBold;incomeTitle.TextSize=18
+popupLabel("Минимальный доход за секунду",16,52,290,25)
+local amountBox=box("incomeAmount", "1", 16,82,440)
+amountBox.Parent=incomePopup;amountBox.ZIndex=22
+if oldAmount<=0 and saved.incomeEnabled==nil then amountBox.Text="1" end
+popupLabel("Выбери единицу:",16,114,440,23)
+local unitButtons={}
+for i,u in ipairs(units) do
+    local x=16+((i-1)%7)*63
+    local y=142+math.floor((i-1)/7)*36
+    unitButtons[u]=incomeButton(incomePopup,u,x,y,56,30,22)
+end
+local priorityToggle=incomeButton(incomePopup,"",16,218,440,26,22)
+local incomeError=popupLabel("",16,248,440,22)
+incomeError.TextColor3=Color3.fromRGB(255,170,110)
+local incomeApply=incomeButton(incomePopup,"Применить",16,274,215,28,22)
+local incomeOff=incomeButton(incomePopup,"Выключить фильтр",239,274,217,28,22)
+local function renderIncomeUI()
+    incomeToggle.Text="Фильтр по доходу"
+    incomeToggle.BackgroundColor3=incomeEnabled and uiTheme.green or uiTheme.card
+    incomeSummary.Text=incomeEnabled and ("Доход от "..amountBox.Text.." "..unitChoice.."/s") or "Доход: любой"
+    incomeSummary.TextColor3=incomeEnabled and Color3.fromRGB(112,235,198) or Color3.fromRGB(145,171,195)
+    incomeSettings.Visible=incomeEnabled
+    priorityToggle.Text="Сначала высокий доход"
+    uiTheme.setSwitch(incomeToggle,incomeEnabled);uiTheme.setSwitch(priorityToggle,incomePriority)
+    for u,b in pairs(unitButtons) do
+        b.BackgroundColor3=u==unitChoice and uiTheme.green or uiTheme.card
+    end
+end
+renderIncomeUI()
+local petTab=incomeButton(panel,"Покупка",12,76,92,31)
+local settingsTab=incomeButton(panel,"Общие",396,76,92,31)
+local resaleTab=incomeButton(panel,"Продажа",300,76,92,31)
+local resaleToggle=incomeButton(resalePage,"",12,38,224,28)
+local oldResaleToggle=incomeButton(resalePage,"",246,38,222,28)
+local protectToggle=incomeButton(resalePage,"",12,194,456,28)
+local protectUnitButton=incomeButton(resalePage,protectUnit.."/с · сменить",320,229,148,26)
+-- Catalog cards: complete category keys supplied by the player.
+local extraKinds={"Egg","Fruit"}
+local extraNames={
+ Egg={"Seaside","Petal","Vineyard","Thornwood","Sakura","LostIdol","Ember","Canyon","Coral","Orchard","Harvest","Crystal","Lagoon","Glacier","Spirit","Thunder","Dragonfire","Sanctum","Cloudspire","Imperial","Starfall","Steam","Neon","Cyber","Mecha","Orbit","Nova","Quantum","BlackHole"},
+ Fruit={"Apple","Pear","Banana","Strawberry","Grapes","Blackberry","Watermelon","Pineapple","Mango","Pepper","Durian","Dragonfruit","Golden Apple","Golden Pepper","Coral Kiwi","Spirit Plum","Storm Cherry","Crystal Pomegranate","Iron Pinecone","Brass Acorn","Neon Avocado","Plasma Lemon","Star Coconut","Zero-G Melon","Starfruit","Ember Fig","Frost Peach","Quantum Berry","Gravity Papaya"}
+}
+local fruitGlyph={Apple="🍎",Pear="🍐",Banana="🍌",Strawberry="🍓",Grapes="🍇",Blackberry="🫐",Watermelon="🍉",Pineapple="🍍",Mango="🥭",Pepper="🌶",Durian="🌰",Dragonfruit="🍈",["Golden Apple"]="🍏",["Golden Pepper"]="🌶",["Coral Kiwi"]="🥝",["Spirit Plum"]="🍑",["Storm Cherry"]="🍒",["Crystal Pomegranate"]="♦",["Iron Pinecone"]="◆",["Brass Acorn"]="🌰",["Neon Avocado"]="🥑",["Plasma Lemon"]="🍋",["Star Coconut"]="🥥",["Zero-G Melon"]="🍈",Starfruit="⭐",["Ember Fig"]="🔥",["Frost Peach"]="🍑",["Quantum Berry"]="🫐",["Gravity Papaya"]="🥭"}
+local extraTitles={Egg="Яйца",Fruit="Фрукты"}
+local extraEnabled={Egg=saved.EggEnabled=="1",Fruit=saved.FruitEnabled=="1"}
+local selected={Egg={},Fruit={}}
+local cards={Egg={},Fruit={}}
+local catalogIcons=type(data.catalogIcons)=="table" and data.catalogIcons or {}
+-- User-provided native image identifiers for all egg categories.
+local eggImages={
+    ["Orchard"]="rbxassetid://86982768231179",
+    ["Seaside"]="rbxassetid://94440618688239",
+    ["Petal"]="rbxassetid://115566934150622",
+    ["Vineyard"]="rbxassetid://100495588933610",
+    ["Thornwood"]="rbxassetid://117640088404057",
+    ["Sakura"]="rbxassetid://84883456744501",
+    ["LostIdol"]="rbxassetid://110297796940892",
+    ["Canyon"]="rbxassetid://93718510824498",
+    ["Lagoon"]="rbxassetid://129206243100577",
+    ["Harvest"]="rbxassetid://105887877791667",
+    ["Dragonfire"]="rbxassetid://106976326692191",
+    ["Sanctum"]="rbxassetid://119874839820287",
+    ["Cloudspire"]="rbxassetid://71300621997929",
+    ["Starfall"]="rbxassetid://131416283380559",
+    ["Imperial"]="rbxassetid://73423797966943",
+    ["Crystal"]="rbxassetid://99591288641528",
+    ["Spirit"]="rbxassetid://108644713768551",
+    ["Thunder"]="rbxassetid://118884015462759",
+    ["Coral"]="rbxassetid://78959141086745",
+    ["Ember"]="rbxassetid://123280780704621",
+    ["Glacier"]="rbxassetid://131728321874060",
+    ["Nova"]="rbxassetid://89439239231024",
+    ["Steam"]="rbxassetid://124869888847782",
+    ["Neon"]="rbxassetid://80855416316581",
+    ["Mecha"]="rbxassetid://95366217255239",
+    ["Cyber"]="rbxassetid://89424378395527",
+    ["Orbit"]="rbxassetid://140442605447671",
+    ["Quantum"]="rbxassetid://93669926491139",
+    ["BlackHole"]="rbxassetid://72094838830582",
+}
+for n,img in pairs(eggImages) do
+    catalogIcons["Egg:"..n]={image=img,offset={0,0},size={0,0}}
+end
+local extraOverlay=bodyPage();extraOverlay.Visible=false
+local extraPopup=new("Frame",extraOverlay,{Position=UDim2.fromOffset(0,0),Size=UDim2.fromOffset(480,350),BackgroundColor3=uiTheme.surface,BorderSizePixel=0,ZIndex=2,Active=true})
+new("UICorner",extraPopup,{CornerRadius=UDim.new(0,16)})
+new("UIStroke",extraPopup,{Color=uiTheme.line,Thickness=1})
+local extras,extraButtons,extraToggles,bulkButtons={}, {}, {}, {}
+local function extraLabel(parent,s,x,y,w,h,z)
+    local l=label(s,x,y,w,h);l.Parent=parent;l.ZIndex=z or 23;return l
+end
+local function extraBox(parent,key,d,x,y,w,z)
+    local b=box(key,d,x,y,w);b.Parent=parent;b.ZIndex=z or 23;return b
+end
+local extraTitle=extraLabel(extraPopup,"",16,12,448,30);extraTitle.Visible=false
+extraTitle.Font=Enum.Font.GothamBold;extraTitle.TextSize=19
+local colors={{116,100,212},{50,153,152},{207,105,141},{219,153,82},{75,126,212},{126,166,85}}
+for i,kind in ipairs(extraKinds) do
+    local k=kind
+    extraButtons[k]=incomeButton(panel,"",108+(i-1)*96,76,92,31)
+    local page=new("Frame",extraPopup,{Position=UDim2.fromOffset(0,0),Size=UDim2.fromOffset(480,350),BackgroundTransparency=1,ZIndex=22,Visible=false})
+    extras[k]=page
+    extraToggles[k]=incomeButton(page,"",12,7,220,29,23)
+    extraBox(page,k.."BulkPrice","0",239,7,100)
+    bulkButtons[k]=incomeButton(page,"Все до P",345,7,123,29,23)
+    extraLabel(page,"Выбери карточки · любые мутации",12,40,310,22)
+    local scroll=new("ScrollingFrame",page,{Position=UDim2.fromOffset(12,67),Size=UDim2.fromOffset(456,223),CanvasSize=UDim2.fromOffset(0,math.ceil(#extraNames[k]/3)*120),ScrollBarThickness=5,BackgroundTransparency=1,BorderSizePixel=0,ZIndex=23,ClipsDescendants=true})
+    for j,n in ipairs(extraNames[k]) do
+        local key=k..":"..n
+        local c=colors[(j-1)%#colors+1]
+        local card=new("Frame",scroll,{Position=UDim2.fromOffset(((j-1)%3)*150,math.floor((j-1)/3)*120),Size=UDim2.fromOffset(143,113),BackgroundColor3=uiTheme.card,BorderSizePixel=0,ZIndex=24})
+        new("UICorner",card,{CornerRadius=UDim.new(0,10)})
+        local stroke=new("UIStroke",card,{Color=uiTheme.line,Thickness=1})
+        local toggle=incomeButton(card,"",5,5,133,76,25)
+        toggle.BackgroundColor3=uiTheme.field
+        local glyph=extraLabel(toggle,k=="Egg" and "" or (fruitGlyph[n] or "◆"),5,3,123,36,26)
+        local eggShape
+        if k=="Egg" then
+            eggShape=new("Frame",toggle,{Position=UDim2.fromOffset(51,2),Size=UDim2.fromOffset(31,38),BackgroundColor3=Color3.fromRGB(148,132,192),BorderSizePixel=0,ZIndex=26})
+            new("UICorner",eggShape,{CornerRadius=UDim.new(1,0)})
+            new("UIStroke",eggShape,{Color=Color3.fromRGB(c[1],c[2],c[3]),Thickness=2})
+            local band=new("Frame",eggShape,{Position=UDim2.fromOffset(4,15),Size=UDim2.fromOffset(23,10),BackgroundColor3=Color3.fromRGB(c[1],c[2],c[3]),BorderSizePixel=0,ZIndex=27})
+            new("UICorner",band,{CornerRadius=UDim.new(1,0)})
+        end
+        glyph.TextSize=27;glyph.TextXAlignment=Enum.TextXAlignment.Center
+        local picture=new("ImageLabel",toggle,{Position=UDim2.fromOffset(46,0),Size=UDim2.fromOffset(42,42),Image="",BackgroundColor3=uiTheme.field,BackgroundTransparency=1,Visible=false,ScaleType=Enum.ScaleType.Fit,ZIndex=27})
+        local nm=extraLabel(toggle,n,4,41,125,32,26)
+        nm.TextSize=12;nm.TextXAlignment=Enum.TextXAlignment.Center;nm.Font=Enum.Font.GothamBold
+        local tick=extraLabel(toggle,"",110,2,20,20,28);tick.TextSize=16;tick.Font=Enum.Font.GothamBold
+        local price=extraBox(card,key,"0",7,85,101,25)
+        extraLabel(card,"P",113,85,25,26,25)
+        selected[k][n]=saved[key..":selected"]=="1" or (saved[key..":selected"]==nil and (tonumber(price.Text) or 0)>0)
+        cards[k][n]={toggle=toggle,price=price,stroke=stroke,tick=tick,picture=picture,glyph=glyph,eggShape=eggShape}
+    end
+    extraLabel(page,"Другая категория (EN)",12,292,448,22)
+    extraBox(page,k.."Custom","",12,316,335)
+    extraBox(page,k.."CustomPrice","0",354,316,110)
+end
+local extraApply=incomeButton(extraPopup,"Готово",244,605,220,34,23);extraApply.Visible=false
+local iconRefresh=incomeButton(extraPopup,"Иконки",350,40,118,22,25)
+local currentExtra
+local function updateIconVisibility(c)
+    local loaded=c.picture.IsLoaded==true and c.picture.Image~=""
+    c.picture.Visible=c.picture.Image~=""
+    c.glyph.Visible=not loaded
+    if c.eggShape then c.eggShape.Visible=not loaded end
+end
+local function showCard(k,n)
+    local c=cards[k][n]
+    if not c then return end
+    local enabled=selected[k][n]
+    c.tick.Text=enabled and "✓" or "○"
+    c.stroke.Color=enabled and Color3.fromRGB(113,239,165) or uiTheme.line
+    c.stroke.Thickness=enabled and 2 or 1
+    c.toggle.BackgroundColor3=enabled and Color3.fromRGB(34,47,52) or uiTheme.field
+    local icon=catalogIcons[k..":"..n]
+    if type(icon)=="table" and type(icon.image)=="string" and icon.image~="" then
+        c.picture.Image=icon.image
+        if type(Vector2)=="table" and type(icon.offset)=="table" and type(icon.size)=="table" then
+            c.picture.ImageRectOffset=Vector2.new(icon.offset[1] or 0,icon.offset[2] or 0)
+            c.picture.ImageRectSize=Vector2.new(icon.size[1] or 0,icon.size[2] or 0)
+        end
+        updateIconVisibility(c)
+    end
+end
+local function renderExtra()
+    for _,k in ipairs(extraKinds) do
+        local enabled=extraEnabled[k]
+        local count=0
+        for _,n in ipairs(extraNames[k]) do
+            if selected[k][n] then count=count+1 end
+            showCard(k,n)
+        end
+        extraButtons[k].Text=extraTitles[k].." "..(enabled and tostring(count) or "—")
+        extraButtons[k].BackgroundColor3=currentPage==k and uiTheme.accentSoft or uiTheme.card
+        extraToggles[k].Text="Автоскупка: "..extraTitles[k]:lower()
+        uiTheme.setSwitch(extraToggles[k],enabled)
+        extras[k].Visible=currentExtra==k
+    end
+    if currentExtra then extraTitle.Text=extraTitles[currentExtra].."  /  "..#extraNames[currentExtra].." видов" end
+    petTab.BackgroundColor3=currentPage=="Pet" and uiTheme.accentSoft or uiTheme.card
+    settingsTab.BackgroundColor3=currentPage=="Settings" and uiTheme.accentSoft or uiTheme.card
+    petPage.Visible=currentPage=="Pet";settingsPage.Visible=currentPage=="Settings"
+    resalePage.Visible=currentPage=="Resale"
+    resaleTab.BackgroundColor3=currentPage=="Resale" and uiTheme.accentSoft or uiTheme.card
+    resaleToggle.Text=resaleEnabled and "Автопродажа: ВКЛ" or "Автопродажа: ВЫКЛ"
+    oldResaleToggle.Text=oldResaleEnabled and "Старые: ВКЛ" or "Старые: ВЫКЛ"
+    protectToggle.Text=protectEnabled and "Защита ценных питомцев: ВКЛ" or "Защита ценных питомцев: ВЫКЛ"
+    protectToggle.BackgroundColor3=protectEnabled and uiTheme.green or uiTheme.card
+    protectUnitButton.Text=protectUnit.."/с · сменить"
+    oldResaleToggle.BackgroundColor3=oldResaleEnabled and Color3.fromRGB(190,112,55) or uiTheme.card
+    uiTheme.setSwitch(resaleToggle,resaleEnabled);uiTheme.setSwitch(oldResaleToggle,oldResaleEnabled);uiTheme.setSwitch(protectToggle,protectEnabled)
+    extraOverlay.Visible=currentPage=="Egg" or currentPage=="Fruit"
+end
+-- Reuse icons already present in the local game's UI. No asset download.
+local function captureIcons()
+    local m=pg:FindFirstChild("MarketMenu")
+    local w=m and m:FindFirstChild("Window")
+    local b=w and w:FindFirstChild("BuyPage")
+    local root=b and b:FindFirstChild("Tiers")
+    if not root then return 0 end
+    local count=0
+    for _,obj in ipairs(root:GetChildren()) do
+        local k=cards.Egg[obj.Name] and "Egg" or cards.Fruit[obj.Name] and "Fruit"
+        if k then
+            local candidates={obj}
+            for _,d in ipairs(obj:GetDescendants()) do candidates[#candidates+1]=d end
+            local best,bestScore
+            for _,d in ipairs(candidates) do
+                if (d:IsA("ImageLabel") or d:IsA("ImageButton")) and d.Image~="" then
+                    local score=0
+                    local name=d.Name:lower()
+                    if name=="picture" then score=score+300000 elseif name:find("icon",1,true) or name:find("tile",1,true) then score=score+100000 end
+                    if name:find("background",1,true) or name=="bg" or name:find("shine",1,true) then score=score-1000000 end
+                    local sz=d.AbsoluteSize
+                    if sz then score=score+math.min(sz.X*sz.Y,50000) end
+                    if not bestScore or score>bestScore then best,bestScore=d,score end
+                end
+            end
+            if best and bestScore>=0 and (k~="Egg" or best.Name=="Picture") then
+                local o,z=best.ImageRectOffset,best.ImageRectSize
+                catalogIcons[k..":"..obj.Name]={image=best.Image,offset={o.X,o.Y},size={z.X,z.Y}}
+                count=count+1
+                showCard(k,obj.Name)
+            end
+        end
+    end
+    return count
+end
+renderExtra()
+local function btn(s,x,w,y)
+    local b=new("TextButton",panel,{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,32),Text=s,BackgroundColor3=uiTheme.card,TextColor3=Color3.new(1,1,1),TextSize=14,Font=Enum.Font.GothamBold,BorderSizePixel=0})
+    new("UICorner",b,{CornerRadius=UDim.new(0,8)});glass(b,0.06,true)
+    return b
+end
+local check=btn("Проверить",14,146,476)
+local start=btn("Запустить",168,146,476)
+local statsButton=btn("Статистика",322,164,476)
+statsButton.BackgroundColor3=uiTheme.accentSoft
+local statsOverlay=new("Frame",gui,{Position=UDim2.new(1,-375,0,115),Size=UDim2.fromOffset(355,395),BackgroundColor3=uiTheme.base,BackgroundTransparency=0.06,BorderSizePixel=0,Active=true,Visible=false,ZIndex=40})
+new("UICorner",statsOverlay,{CornerRadius=UDim.new(0,14)});glass(statsOverlay,0.06,true)
+local statsWindow=statsOverlay
+local function statsLabel(t,x,y,w,h)
+    local l=pageLabel(statsWindow,t,x,y,w,h);l.ZIndex=42;return l
+end
+local statsTitle=statsLabel("Статистика",14,8,190,30)
+statsTitle.Font=Enum.Font.GothamBold;statsTitle.TextSize=17;statsTitle.Active=true
+statsTitle.Size=UDim2.new(1,-100,0,30)
+local statsClose=incomeButton(statsWindow,"×",0,8,34,30,44)
+statsClose.Position=UDim2.new(1,-45,0,8)
+local statsScroll=new("ScrollingFrame",statsWindow,{Position=UDim2.fromOffset(12,47),Size=UDim2.new(1,-24,1,-94),BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=4,CanvasSize=UDim2.fromOffset(0,0),AutomaticCanvasSize=Enum.AutomaticSize.Y,ZIndex=42})
+local statsBody=new("TextLabel",statsScroll,{Position=UDim2.fromOffset(2,0),Size=UDim2.new(1,-9,0,0),AutomaticSize=Enum.AutomaticSize.Y,BackgroundTransparency=1,Text="",TextColor3=Color3.fromRGB(221,234,248),TextSize=14,Font=Enum.Font.Gotham,TextWrapped=true,TextXAlignment=Enum.TextXAlignment.Left,TextYAlignment=Enum.TextYAlignment.Top,ZIndex=43})
+local copy=incomeButton(statsWindow,"Журнал",10,0,105,28,44)
+copy.Position=UDim2.new(0,10,1,-36)
+local statsCopy=incomeButton(statsWindow,"Отчёт",122,0,105,28,44)
+statsCopy.Position=UDim2.new(0,122,1,-36)
+local statsResize=incomeButton(statsWindow,"◢",0,0,24,24,45)
+statsResize.Position=UDim2.new(1,-27,1,-27);statsResize.Active=true
+
+local activity={}
+uiTheme.activityFrames={}
+for i,name in ipairs({"Поиск","Покупка","Продажа"}) do
+    local x=14+(i-1)*158
+    local frame=new("Frame",panel,{Position=UDim2.fromOffset(x,514),Size=UDim2.fromOffset(152,26),BackgroundColor3=uiTheme.card,BorderSizePixel=0})
+    new("UICorner",frame,{CornerRadius=UDim.new(0,8)});glass(frame,0.12,true)
+    local l=pageLabel(frame,name..": выкл",8,1,136,24);l.TextSize=12
+    activity[i]=l;uiTheme.activityFrames[i]=frame
+end
+local function activityText(i,s,active)
+    if not alive then return end
+    local l=activity[i];local value=({"Поиск","Покупка","Продажа"})[i]..": "..s
+    if l.Text==value then return end
+    l.Text=value
+    l.TextColor3=active and Color3.fromRGB(117,222,175) or Color3.fromRGB(157,171,190)
+end
+local status=label("Готово",14,541,472,24)
+status.TextColor3=Color3.fromRGB(111,217,222)
+status.TextSize=12
+local coverage=label("Категории: —",14,566,472,38)
+coverage.TextSize=12
+coverage.TextColor3=Color3.fromRGB(145,171,195)
+local journal=label("",14,608,472,42)
+journal.TextYAlignment=Enum.TextYAlignment.Top
+journal.TextSize=12
+local storageLabel=label("",14,649,472,18)
+storageLabel.TextSize=11
+storageLabel.TextColor3=Color3.fromRGB(145,171,195)
+do
+    local lastW,lastH=-1,-1
+    local function layout()
+        local cam=workspace.CurrentCamera
+        if not cam then return end
+        local v=cam.ViewportSize
+        if v.X==lastW and v.Y==lastH then return end
+        lastW,lastH=v.X,v.Y
+        local top,bottom=game:GetService("GuiService"):GetGuiInset()
+        local width=math.max(240,v.X-(top and top.X or 0)-(bottom and bottom.X or 0)-16)
+        local height=math.max(220,v.Y-(top and top.Y or 0)-(bottom and bottom.Y or 0)-16)
+        local scale=math.min(1,width/500,math.max(.45,height/410))
+        uiTheme.panelScale.Scale=scale
+        local h=math.min(672,math.floor(height/scale))
+        local compact=h<650
+        local content=compact and math.clamp(h-222,100,350) or 350
+        panel.Size=UDim2.fromOffset(500,h)
+        panel.Position=UDim2.fromOffset(math.max(0,(width+16-500*scale)/2),math.max(0,(height+16-h*scale)/2))
+        uiTheme.pageViewport.Size=UDim2.fromOffset(480,content)
+        uiTheme.pageViewport.ScrollingEnabled=content<350
+        uiTheme.pageViewport.ScrollBarThickness=content<350 and 5 or 0
+        local y=112+content+10
+        check.Position=UDim2.fromOffset(14,y);start.Position=UDim2.fromOffset(168,y);statsButton.Position=UDim2.fromOffset(322,y)
+        for i,f in ipairs(uiTheme.activityFrames) do f.Position=UDim2.fromOffset(14+(i-1)*158,y+38) end
+        status.Position=UDim2.fromOffset(14,y+65)
+        coverage.Position=UDim2.fromOffset(14,y+90);coverage.Visible=not compact
+        journal.Position=UDim2.fromOffset(14,y+130);journal.Visible=not compact
+        storageLabel.Position=UDim2.fromOffset(14,h-20);storageLabel.Visible=not compact
+        if width<500 or height<450 then
+            statsOverlay.Size=UDim2.fromOffset(math.min(355,width),math.min(395,height))
+            statsOverlay.Position=UDim2.fromOffset(math.max(4,width-math.min(355,width)+4),8)
+        end
+    end
+    pcall(layout)
+    task.spawn(function()
+        while alive do task.wait(1);if alive then pcall(layout) end end
+    end)
+end
+local function balance()
+    local x=player:GetAttribute("TimePoints")
+    if type(x)=="number" and x==x and x>=0 and x<math.huge then return math.floor(x) end
+end
+local function refreshBalance()
+    if not alive then return end
+    local b=balance()
+    balanceText.Text="Баланс P: "..tostring(b or "—")
+    local delta=b and sessionStartBalance and b-sessionStartBalance or 0
+    profitText.Text="Заработок: "..(delta>0 and "+" or "")..tostring(delta).." P"
+    profitText.TextColor3=delta<0 and Color3.fromRGB(255,132,150) or delta>0 and Color3.fromRGB(113,245,190) or Color3.fromRGB(203,223,246)
+end
+local function statsText()
+    local b=balance()
+    local delta=b and sessionStartBalance and b-sessionStartBalance or 0
+    local q,protected,manual=0,0,0
+    for _,r in ipairs(resaleRecords) do
+        if r.state=="queued" or r.state=="returning" then q=q+1
+        elseif r.state=="protected" then protected=protected+1
+        elseif r.state=="manual" then manual=manual+1 end
+    end
+    local elapsed=sessionStats.started and math.max(0,math.floor(os.clock()-sessionStats.started)) or 0
+    return table.concat({
+        "Заработок: "..(delta>0 and "+" or "")..delta.." P",
+        "Баланс: "..tostring(b or "—").." P",
+        "Куплено питомцев: "..sessionStats.petBuys,
+        "Яиц: "..sessionStats.eggBuys.."   Фруктов: "..sessionStats.fruitBuys,
+        "Потрачено: "..sessionStats.spent.." P",
+        "На рынке: "..(sessionStats.marketCount and tostring(sessionStats.marketCount).." / 10 (снимок)" or "— (нет ответа рынка)"),
+        "Выставлено за сеанс: "..sessionStats.listed,
+        "Очередь: "..q.."   Защищено: "..protected,
+        "Требуют проверки: "..manual,
+        "Время: "..string.format("%02d:%02d:%02d",math.floor(elapsed/3600),math.floor(elapsed/60)%60,elapsed%60),
+        "Поиск: "..math.floor(sessionStats.listMs).." мс   Покупка: "..math.floor(sessionStats.buyMs).." мс",
+         "Тренировка: "..sessionStats.chops.." с   Бонусов (наж.): "..sessionStats.bonusClicks,
+        "Прыжки AFK: "..sessionStats.jumps,
+        "Заработок — изменение баланса с запуска."
+    },"\n")
+end
+local function refreshStats()
+    if alive and statsOverlay.Visible then statsBody.Text=statsText().."\n\nПоследние операции\n"..(journal.Text~="" and journal.Text or "—") end
+end
+on(statsButton.Activated,function() statsOverlay.Visible=true;statsRefreshRequested=true;refreshStats() end)
+on(statsClose.Activated,function() statsOverlay.Visible=false end)
+on(statsCopy.Activated,function()
+    if type(setclipboard)=="function" then pcall(setclipboard,statsText()) end
+end)
+on(player:GetAttributeChangedSignal("TimePoints"),function() refreshBalance();refreshStats() end)
+refreshBalance()
+task.spawn(function()
+    while alive do
+        task.wait(1)
+        if alive then refreshBalance();refreshStats() end
+    end
+end)
+local function render()
+    local l={}
+    for i=math.max(1,#history-4),#history do
+        if type(history[i])=="string" then l[#l+1]=history[i] end
+    end
+    journal.Text=#l>0 and table.concat(l,"\n") or "История пока пуста"
+end
+local function save()
+    local s={}
+    for k,b in pairs(boxes) do s[k]=b.Text end
+    s.incomeUnit=unitChoice
+    s.marketV7="1"
+    s.fastV91="1"
+    s.resaleEnabled=resaleEnabled and "1" or "0"
+    s.afkEnabled=afkEnabled and "1" or "0"
+    s.oldResaleEnabled=oldResaleEnabled and "1" or "0"
+    s.protectEnabled=protectEnabled and "1" or "0"
+    s.protectUnit=protectUnit
+    s.continuousV101="1"
+    for _,k in ipairs(extraKinds) do s[k.."Enabled"]=extraEnabled[k] and "1" or "0" end
+    s.incomeEnabled=incomeEnabled and "1" or "0"
+    s.incomePriority=incomePriority and "1" or "0"
+    for _,k in ipairs(extraKinds) do for _,n in ipairs(extraNames[k]) do
+        s[k..":"..n..":selected"]=selected[k][n] and "1" or "0"
+    end end
+    local d={settings=s,history=history,catalogIcons=catalogIcons,resaleRecords=resaleRecords};env.DanzlerMarketData=d
+    local ok=false
+    if type(writefile)=="function" then
+        local success,result=pcall(function() return writefile(path,hs:JSONEncode(d)) end)
+        ok=success and result~=false
+    end
+    if alive then storageLabel.Text=ok and "Настройки сохранены" or "Настройки только в текущем сеансе" end
+end
+for _,b in pairs(boxes) do on(b.FocusLost,save) end
+local function incomeEditable()
+    if running or busy then
+        status.Text="Сначала останови поиск, чтобы изменить фильтр."
+        return false
+    end
+    return true
+end
+on(fastPreset.Activated,function()
+    if not incomeEditable() then return end
+    boxes.pages.Text="2";boxes.delay.Text="0.8";save()
+    status.Text="Быстрый режим включён"
+end)
+for _,kind in ipairs(extraKinds) do
+    local k=kind
+    on(extraButtons[k].Activated,function()
+        currentExtra=k;currentPage=k;pcall(captureIcons);renderExtra()
+    end)
+    on(extraToggles[k].Activated,function()
+        if not incomeEditable() then return end
+        extraEnabled[k]=not extraEnabled[k];renderExtra();save()
+    end)
+end
+on(resaleTab.Activated,function() currentPage="Resale";currentExtra=nil;renderExtra() end)
+on(resaleToggle.Activated,function()
+    if not incomeEditable() then return end
+    resaleEnabled=not resaleEnabled;renderExtra();save()
+end)
+on(oldResaleToggle.Activated,function()
+    if not incomeEditable() then return end
+    oldResaleEnabled=not oldResaleEnabled;renderExtra();save()
+    status.Text=oldResaleEnabled and "Старые: выбранные редкости; цена покупки неизвестна. Locked защищены." or "Старый инвентарь не продаётся"
+end)
+on(protectToggle.Activated,function()
+    if not incomeEditable() then return end
+    protectEnabled=not protectEnabled;renderExtra();save()
+    status.Text=protectEnabled and "Защита включена — ценные и неизвестные не продаются." or "Защита отключена."
+end)
+on(protectUnitButton.Activated,function()
+    if not incomeEditable() then return end
+    local idx=1
+    for i,u in ipairs(units) do if u==protectUnit then idx=i;break end end
+    protectUnit=units[idx%#units+1];renderExtra();save()
+end)
+on(petTab.Activated,function() currentPage="Pet";currentExtra=nil;renderExtra() end)
+on(settingsTab.Activated,function() currentPage="Settings";currentExtra=nil;renderExtra() end)
+for _,kind in ipairs(extraKinds) do
+    local k=kind
+    on(bulkButtons[k].Activated,function()
+        if not incomeEditable() then return end
+        local p=tonumber(boxes[k.."BulkPrice"].Text)
+        if not p or p<=0 or p>=math.huge or p%1~=0 then status.Text="Укажи положительную максимальную цену P";return end
+        for _,n in ipairs(extraNames[k]) do
+            boxes[k..":"..n].Text=tostring(p);selected[k][n]=true
+        end
+        extraEnabled[k]=true;renderExtra();save()
+    end)
+end
+for _,kind in ipairs(extraKinds) do
+    local k=kind
+    for _,name in ipairs(extraNames[k]) do
+        local n=name
+        local c=cards[k][n]
+        if c.picture.GetPropertyChangedSignal then
+            on(c.picture:GetPropertyChangedSignal("IsLoaded"),function() updateIconVisibility(c) end)
+        end
+        on(c.toggle.Activated,function()
+            if not incomeEditable() then return end
+            selected[k][n]=not selected[k][n]
+            if selected[k][n] then extraEnabled[k]=true end
+            renderExtra();save()
+        end)
+        on(c.price.FocusLost,function()
+            if (tonumber(c.price.Text) or 0)>0 then selected[k][n]=true;extraEnabled[k]=true end
+            renderExtra();save()
+        end)
+    end
+end
+on(iconRefresh.Activated,function()
+    local ok,n=pcall(captureIcons)
+    iconRefresh.Text=ok and ("Найдено: "..n) or "Иконки недоступны"
+    save()
+end)
+-- Capture icons as the player visits different pages of the normal market.
+if pg.DescendantAdded then
+    local iconPending=false
+    on(pg.DescendantAdded,function(obj)
+        if iconPending or not alive then return end
+        if obj.Name~="Tiers" and not (obj.Parent and obj.Parent.Name=="Tiers") then return end
+        iconPending=true
+        task.spawn(function()
+            task.wait(0.2);iconPending=false
+            if alive then pcall(captureIcons);save() end
+        end)
+    end)
+end
+on(extraApply.Activated,function()
+    currentPage="Pet";currentExtra=nil;renderExtra();save()
+end)
+local function openIncome()
+    incomeError.Text=""
+    incomeOverlay.Visible=true
+    renderIncomeUI()
+end
+on(incomeToggle.Activated,function()
+    if not incomeEditable() then return end
+    incomeEnabled=not incomeEnabled
+    if incomeEnabled then openIncome() else incomeOverlay.Visible=false end
+    renderIncomeUI();save()
+end)
+on(incomeSettings.Activated,function()
+    if incomeEditable() and incomeEnabled then openIncome() end
+end)
+on(amountBox.FocusLost,function() renderIncomeUI() end)
+for u,b in pairs(unitButtons) do
+    local chosen=u
+    on(b.Activated,function()
+        unitChoice=chosen;renderIncomeUI();save()
+    end)
+end
+on(priorityToggle.Activated,function()
+    incomePriority=not incomePriority;renderIncomeUI();save()
+end)
+on(incomeApply.Activated,function()
+    local amount=tonumber((amountBox.Text:gsub(",",".")))
+    if not amount or amount~=amount or amount<=0 or amount*unitValues[unitChoice]>=math.huge then
+        incomeError.Text="Введи положительное число, например 2.5"
+        return
+    end
+    incomeEnabled=true;incomeOverlay.Visible=false;renderIncomeUI();save()
+end)
+on(incomeOff.Activated,function()
+    incomeEnabled=false;incomeOverlay.Visible=false;renderIncomeUI();save()
+end)
+render();save()
+local function say(s)
+    print("[DM11.0]",s)
+    if alive and gui.Parent then status.Text=s end
+end
+local savePending=false
+local function record(s)
+    history[#history+1]=os.date("%H:%M:%S").." "..s
+    while #history>60 do table.remove(history,1) end
+    render()
+    if not savePending then
+        savePending=true
+        task.spawn(function()
+            task.wait(0.75)
+            savePending=false
+            if alive then save() end
+        end)
+    end
+end
+local function updateState()
+    if not alive or not gui.Parent then return end
+    if not running then for i=1,3 do activityText(i,"выкл",false) end end
+    local red=uiTheme.red
+    local green=uiTheme.green
+    local amber=Color3.fromRGB(236,178,66)
+    local normal=uiTheme.card
+    if running and mode=="buy" then
+        indicator.Text="РАБОТАЕТ"
+        indicator.TextColor3=green
+        start.Text="Остановить"
+        start.BackgroundColor3=red
+        check.Text="Проверить"
+        check.BackgroundColor3=normal
+    elseif running and mode=="waiting" then
+        indicator.Text="ОЖИДАЕТ P"
+        indicator.TextColor3=amber
+        start.Text="Остановить"
+        start.BackgroundColor3=red
+        check.Text="Проверить"
+        check.BackgroundColor3=normal
+    elseif running and mode=="preview" then
+        indicator.Text="ПРОВЕРКА"
+        indicator.TextColor3=amber
+        start.Text="Остановить"
+        start.BackgroundColor3=red
+        check.Text="Остановить"
+        check.BackgroundColor3=amber
+    elseif busy or activeSaleWorkers>0 then
+        indicator.Text="ОСТАНОВКА"
+        indicator.TextColor3=amber
+        start.Text="Подожди..."
+        start.BackgroundColor3=normal
+        check.Text="Подожди..."
+        check.BackgroundColor3=normal
+    else
+        indicator.Text="ОСТАНОВЛЕН"
+        indicator.TextColor3=red
+        start.Text="Запустить"
+        start.BackgroundColor3=uiTheme.accent
+        check.Text="Проверить"
+        check.BackgroundColor3=normal
+    end
+end
+local function stop(s)
+    running=false
+    updateState()
+    say(s)
+    if alive then save() end
+end
+do
+    local tags={}
+    uiTheme.clearEsp=function()
+        for p,tag in pairs(tags) do pcall(function() tag:Destroy() end);tags[p]=nil end
+    end
+    local function renderEsp()
+        uiTheme.espToggle.Text=uiTheme.espEnabled and "ESP игроков: ВКЛ" or "ESP игроков: ВЫКЛ"
+        uiTheme.setSwitch(uiTheme.espToggle,uiTheme.espEnabled)
+    end
+    renderEsp()
+    on(uiTheme.espToggle.Activated,function()
+        uiTheme.espEnabled=not uiTheme.espEnabled;renderEsp()
+        if not uiTheme.espEnabled then uiTheme.clearEsp() end
+    end)
+    task.spawn(function()
+        while alive do
+            if uiTheme.espEnabled then
+                pcall(function()
+                    local char=player.Character
+                    local me=char and char:FindFirstChild("HumanoidRootPart")
+                    local seen={}
+                    if me then
+                        for _,p in ipairs(game.Players:GetPlayers()) do
+                            local c=p.Character
+                            local root=c and c:FindFirstChild("HumanoidRootPart")
+                            if p~=player and root then
+                                local distance=(me.Position-root.Position).Magnitude
+                                if distance<=300 then
+                                    seen[p]=true
+                                    local tag=tags[p]
+                                    if not tag then
+                                        tag=new("BillboardGui",pg,{Name="DanzlerMarketESP",Adornee=root,AlwaysOnTop=true,MaxDistance=300,Size=UDim2.fromOffset(152,26),StudsOffsetWorldSpace=Vector3.new(0,3.3,0)})
+                                        tags[p]=tag
+                                        local l=new("TextLabel",tag,{Name="Text",Size=UDim2.new(1,0,1,0),BackgroundColor3=uiTheme.base,BackgroundTransparency=.15,TextColor3=uiTheme.text,TextSize=12,Font=Enum.Font.GothamBold,TextStrokeTransparency=.9,Text="",BorderSizePixel=0})
+                                        new("UICorner",l,{CornerRadius=UDim.new(0,6)})
+                                        new("UIStroke",l,{Color=uiTheme.accent,Thickness=1})
+                                    end
+                                    tag.Adornee=root
+                                    local label=tag:FindFirstChild("Text")
+                                    if label then label.Text=p.Name.."  ·  "..math.floor(distance).." st" end
+                                end
+                            end
+                        end
+                    end
+                    for p,tag in pairs(tags) do if not seen[p] then tag:Destroy();tags[p]=nil end end
+                end)
+            end
+            task.wait(.35)
+        end
+        uiTheme.clearEsp()
+    end)
+end
+local function cleanup()
+    if alive then save() end
+    alive=false;running=false
+    if uiTheme.clearEsp then uiTheme.clearEsp() end
+    for _,c in ipairs(links) do pcall(function() c:Disconnect() end) end
+    if gui.Parent then gui:Destroy() end
+end
+env.DanzlerMarketStop=cleanup
+on(gui.Destroying,function()
+    alive=false;running=false
+    if uiTheme.clearEsp then uiTheme.clearEsp() end
+    for _,c in ipairs(links) do pcall(function() c:Disconnect() end) end
+end)
+local inputService=game:GetService("UserInputService")
+-- The independent statistics window remains visible when Right Shift hides the main panel.
+do
+    local action,origin,position,size,touch
+    local function begin(kind,i)
+        if i.UserInputType~=Enum.UserInputType.MouseButton1 and i.UserInputType~=Enum.UserInputType.Touch then return end
+        action=kind;origin=i.Position;position=statsOverlay.AbsolutePosition;size=statsOverlay.AbsoluteSize;touch=i
+    end
+    on(statsTitle.InputBegan,function(i) begin("drag",i) end)
+    on(statsResize.InputBegan,function(i) begin("resize",i) end)
+    on(inputService.InputChanged,function(i)
+        if not action or (i.UserInputType~=Enum.UserInputType.MouseMovement and i~=touch) then return end
+        local d=i.Position-origin
+        local cam=workspace.CurrentCamera
+        local v=cam and cam.ViewportSize or Vector2.new(1920,1080)
+        if action=="drag" then
+            statsOverlay.Position=UDim2.fromOffset(math.clamp(position.X+d.X,0,math.max(0,v.X-80)),math.clamp(position.Y+d.Y,0,math.max(0,v.Y-65)))
+        else
+            statsOverlay.Size=UDim2.fromOffset(math.clamp(size.X+d.X,250,math.max(250,v.X-position.X)),math.clamp(size.Y+d.Y,175,math.max(175,v.Y-position.Y-36)))
+        end
+    end)
+    on(inputService.InputEnded,function(i)
+        if action and (i.UserInputType==Enum.UserInputType.MouseButton1 or i==touch) then action=nil;touch=nil end
+    end)
+end
+local lastActivity=os.clock()
+local afkInterval=afkMinutes*60
+local function renderAfk()
+    local left=math.max(0,math.ceil(afkInterval-(os.clock()-lastActivity)))
+    afkButton.Text=afkEnabled and ("AFK  "..string.format("%02d:%02d",math.floor(left/60),left%60)) or "AFK: ВЫКЛ"
+    uiTheme.setSwitch(afkButton,afkEnabled)
+end
+renderAfk()
+on(afkButton.Activated,function()
+    afkEnabled=not afkEnabled;lastActivity=os.clock();renderAfk();save()
+    print("[AFK]",afkEnabled and ("ON — jump after "..afkMinutes.." minutes idle") or "OFF")
+end)
+on(boxes.afkMinutes.FocusLost,function()
+    local n=tonumber(boxes.afkMinutes.Text)
+    if n and n==n and n%1==0 and n>=1 and n<=10 then
+        afkMinutes=n;afkInterval=n*60;lastActivity=os.clock()
+    end
+    boxes.afkMinutes.Text=tostring(afkMinutes);renderAfk();save()
+end)
+on(inputService.InputBegan,function() lastActivity=os.clock();if afkEnabled then renderAfk() end end)
+-- A single jump keeps the original position; no mouse movement or teleport.
+task.spawn(function()
+    while alive do
+        task.wait(5)
+        if alive and afkEnabled then renderAfk() end
+        if alive and afkEnabled and os.clock()-lastActivity>=afkInterval then
+            local ok,didJump=pcall(function()
+                local char=player.Character
+                local h=char and char:FindFirstChildOfClass("Humanoid")
+                if not h or h.Health<=0 or h.Sit or h.MoveDirection.Magnitude>0.05 then return false end
+                if h.FloorMaterial==Enum.Material.Air then return false end
+                h.Jump=true
+                return true
+            end)
+            if ok and didJump then
+                lastActivity=os.clock();renderAfk();sessionStats.jumps=sessionStats.jumps+1
+                print("[AFK] Jump")
+            elseif not ok then
+                lastActivity=os.clock()
+                print("[AFK] Movement unavailable:",didJump)
+            end
+        end
+    end
+end)
+-- Resolve the current plot by TrainingSign.OwnerUserId; never store coordinates.
+local farmInput, farmAttemptSpot, farmAttemptChar
+local bonusSeen=setmetatable({},{__mode="k"})
+local lastFarmLog=-100
+local farmNextTravel=0
+local farmAttemptAt=nil
+local farmTravelState="idle"
+local lastTrainingTick=0
+local function farmControls()
+    farmToggle.Text=farmEnabled and "Автофарм: ВКЛ" or "Автофарм: ВЫКЛ"
+    uiTheme.setSwitch(farmToggle,farmEnabled)
+end
+local function ownTraining()
+    local plots=workspace:FindFirstChild("Plots")
+    if not plots then return nil,"Базы ещё загружаются" end
+    local own
+    for _,plot in ipairs(plots:GetChildren()) do
+        local base=plot:FindFirstChild("Base")
+        local training=base and base:FindFirstChild("Training")
+        local sign=training and training:FindFirstChild("TrainingSign")
+        if sign and tonumber(sign:GetAttribute("OwnerUserId"))==player.UserId then
+            if own then return nil,"Найдено несколько своих баз" end
+            own=training
+        end
+    end
+    if not own then return nil,"Своя база пока не найдена" end
+    local spot=own:FindFirstChild("TrainingSpot")
+    if not spot or not (spot:IsA("BasePart") or spot:IsA("Model")) then return nil,"Точка тренировки не загружена" end
+    return spot,nil,own:FindFirstChild("TrainingPad")
+end
+local function spotFrame(spot)
+    return spot:IsA("BasePart") and spot.CFrame or spot:GetPivot()
+end
+local function trainingHere(spot)
+    if not spot or player:GetAttribute("Training")~=true then return false end
+    local char=player.Character
+    local root=char and char:FindFirstChild("HumanoidRootPart")
+    return root~=nil and (root.Position-spotFrame(spot).Position).Magnitude<=12
+end
+farmControls()
+on(farmToggle.Activated,function()
+    farmEnabled=not farmEnabled;farmControls()
+    farmAttemptAt=nil;farmAttemptSpot=nil;farmAttemptChar=nil;farmTravelState="idle";farmNextTravel=0
+    if farmEnabled then
+        local ok,v=pcall(function() return game:GetService("VirtualInputManager") end)
+        farmInput=ok and v or nil
+        if trainingHere(ownTraining()) then farmStatus.Text="Тренировка активна • своя база"
+        else farmStatus.Text="Возврат к тренировочному дереву…" end
+    else farmStatus.Text="Автофарм выключен" end
+end)
+local function shown(o)
+    local n=o
+    while n and n~=pg do
+        if n:IsA("GuiObject") and not n.Visible then return false end
+        if n:IsA("LayerCollector") and not n.Enabled then return false end
+        n=n.Parent
+    end
+    return n==pg
+end
+local function freeMultiplier(button)
+    if not button or not button:IsA("GuiButton") or not shown(button) or button.Interactable==false then return nil end
+    local body=button:FindFirstChild("Body")
+    local disc=body and body:FindFirstChild("Disc")
+    local times=disc and disc:FindFirstChild("Times")
+    if not times or not (times:IsA("TextLabel") or times:IsA("TextButton")) or not shown(times) then return nil end
+    local text=times.Text
+    if type(text)~="string" then return nil end
+    local n=tonumber(text:gsub("×","x"):gsub(",","."):match("^%s*[xX]%s*(%d+%.?%d*)%s*$"))
+    if not n or n<=1 or n>5 then return nil,"неразрешённый множитель" end
+    -- Even a small multiplier can be paid. Reject price nodes and any nonempty price text.
+    if body:FindFirstChild("Price") then return nil,"указана цена" end
+    for _,d in ipairs(body:GetDescendants()) do
+        if d~=times and shown(d) then
+            local name=d.Name:lower()
+            if name:find("robux",1,true) or name:find("price",1,true) or name:find("cost",1,true) or name:find("purchase",1,true) or name:find("product",1,true) then return nil end
+            if (d:IsA("TextLabel") or d:IsA("TextButton")) and type(d.Text)=="string" then
+                local t=d.Text:lower()
+                if t:find("robux",1,true) or t:find("робук",1,true) or t:find("Ⓡ",1,true) or t:find("r$",1,true) or t:match("%d") then return nil end
+            end
+        end
+    end
+    return text
+end
+local function coveredBy(o,x,y)
+    if not o.Visible then return false end
+    local p,s=o.AbsolutePosition,o.AbsoluteSize
+    return p and s and x>=p.X and x<=p.X+s.X and y>=p.Y and y<=p.Y+s.Y
+end
+local function pressNative(button,verify,anchor)
+    if not farmInput then return false,"автонажатие недоступно" end
+    if not button or not shown(button) or button.Interactable==false then return false,"кнопка скрыта" end
+    anchor=anchor or button
+    local gs=game:GetService("GuiService")
+    if gs.MenuIsOpen then return false,"закрой меню Roblox" end
+    local consoleOk,consoleOpen=pcall(function() return game:GetService("StarterGui"):GetCore("DevConsoleVisible") end)
+    if consoleOk and consoleOpen then return false,"закрой F9" end
+    local inset=gs:GetGuiInset()
+    local curtain=pg:FindFirstChild("CurtainFade")
+    local fade=curtain and curtain:FindFirstChild("Frame")
+    local function hitTarget(x,y)
+        if coveredBy(panel,x,y) or coveredBy(statsOverlay,x,y) or coveredBy(uiTheme.openButton,x,y) then return false,"наше меню" end
+        local top
+        for _,hit in ipairs(pg:GetGuiObjectsAtPosition(x,y) or {}) do
+            if not (hit==fade and hit:IsA("Frame") and hit.Active==false) then top=hit;break end
+        end
+        if not top then return false,"кнопка не найдена в точке" end
+        if top~=button and not top:IsDescendantOf(button) then return false,"перекрыта: "..top.Name end
+        return true
+    end
+    local points={{.5,.5},{.28,.5},{.72,.5},{.5,.28},{.5,.72},{.28,.28},{.72,.28},{.28,.72},{.72,.72}}
+    local function findPoint()
+        local pos,size=anchor.AbsolutePosition,anchor.AbsoluteSize
+        if not pos or not size or size.X<2 or size.Y<2 then return nil,nil,"нет размера кнопки" end
+        local why,coverPanel,coverStats,coverOpen
+        for _,uv in ipairs(points) do
+            local x,y=math.floor(pos.X+size.X*uv[1]),math.floor(pos.Y+size.Y*uv[2])
+            coverPanel=coverPanel or coveredBy(panel,x,y)
+            coverStats=coverStats or coveredBy(statsOverlay,x,y)
+            coverOpen=coverOpen or coveredBy(uiTheme.openButton,x,y)
+            local ok,reason=hitTarget(x,y)
+            if ok then return x,y end
+            why=reason
+        end
+        return nil,nil,why,coverPanel,coverStats,coverOpen
+    end
+    local hidden={}
+    local listener,mouseListener
+    local observed
+    local function restore()
+        for _,o in ipairs(hidden) do pcall(function() if o.Parent then
+            if o==panel then o.Visible=not uiTheme.menuCollapsed elseif o==uiTheme.openButton then o.Visible=uiTheme.menuCollapsed else o.Visible=true end
+        end end) end
+        hidden={}
+    end
+    local sx,sy,down
+    local ran,result,detail=pcall(function()
+        local x,y,why,overPanel,overStats,overOpen=findPoint()
+        if not x and (overPanel or overStats or overOpen) then
+            -- Yield only our own overlapping windows for the duration of this click.
+            if overPanel and panel.Visible then hidden[#hidden+1]=panel;panel.Visible=false end
+            if overStats and statsOverlay.Visible then hidden[#hidden+1]=statsOverlay;statsOverlay.Visible=false end
+            if overOpen and uiTheme.openButton.Visible then hidden[#hidden+1]=uiTheme.openButton;uiTheme.openButton.Visible=false end
+            task.wait()
+            x,y,why=findPoint()
+        end
+        if not x then return false,why end
+        if not verify() or gs.MenuIsOpen or not hitTarget(x,y) then return false,"содержимое изменилось" end
+        sx,sy=x+inset.X,y+inset.Y
+        pcall(function() listener=button.Activated:Connect(function() observed="Activated" end) end)
+        pcall(function() mouseListener=button.MouseButton1Click:Connect(function() observed=observed or "MouseButton1Click" end) end)
+        down=true
+        farmInput:SendMouseButtonEvent(sx,sy,0,true,game,0)
+        task.wait(0.035)
+        -- The popup can move during its entrance animation. Release over the
+        -- same verified free button if its old position is no longer usable.
+        if verify() and not hitTarget(x,y) then
+            local nx,ny=findPoint()
+            if nx then sx,sy=nx+inset.X,ny+inset.Y end
+        end
+        farmInput:SendMouseButtonEvent(sx,sy,0,false,game,0)
+        down=false
+        restore()
+        task.wait(0.06)
+        print("[FREE BONUS INPUT] GUI",x,y,"SCREEN",sx,sy,"event",observed or "none")
+        return true,observed or "ввод отправлен; событие не получено"
+    end)
+    if down then pcall(function() farmInput:SendMouseButtonEvent(sx,sy,0,false,game,0) end) end
+    restore()
+    if listener then pcall(function() listener:Disconnect() end) end
+    if mouseListener then pcall(function() mouseListener:Disconnect() end) end
+    if not ran then return false,"виртуальный ввод: "..tostring(result) end
+    return result,detail
+end
+local function pressBonusSignal(button,signalName,verify)
+    if not verify() then return false,"бонус изменился" end
+    local signal=button[signalName]
+    if not signal then return false,"нет события "..signalName end
+    local connections
+    if type(getconnections)=="function" then
+        local ok,c=pcall(getconnections,signal)
+        if ok and type(c)=="table" then
+            connections=c
+            if #c==0 then return false,"нет обработчика "..signalName end
+        end
+    end
+    if not verify() then return false,"бонус изменился" end
+    if type(firesignal)=="function" then
+        local ok,err
+        if signalName=="Activated" then ok,err=pcall(firesignal,signal,nil,1)
+        else ok,err=pcall(firesignal,signal) end
+        if ok then return true,signalName end
+        print("[FREE BONUS] signal failed",signalName,tostring(err))
+    end
+    -- Some clients expose a Fire method on a single GUI connection.
+    if connections and #connections==1 then
+        local c=connections[1]
+        local ok,fire=pcall(function() return c.Fire end)
+        if ok and type(fire)=="function" and verify() then
+            local called
+            if signalName=="Activated" then called=pcall(fire,c,nil,1)
+            else called=pcall(fire,c) end
+            if called then return true,signalName..".Fire" end
+        end
+    end
+    return false,"событие недоступно: "..signalName
+end
+local function attemptBonus(b,mult,step)
+    local function verify()
+        return alive and farmEnabled and trainingHere(ownTraining()) and freeMultiplier(b)==mult
+    end
+    if not verify() then return false,"бонус изменился" end
+    if step==7 then return pressBonusSignal(b,"MouseButton1Click",verify) end
+    if step==8 then return pressBonusSignal(b,"Activated",verify) end
+    local body=b:FindFirstChild("Body")
+    local disc=body and body:FindFirstChild("Disc")
+    local anchor=step%2==0 and disc or b
+    local sz=anchor and anchor.AbsoluteSize
+    if not sz or sz.X<2 or sz.Y<2 then anchor=anchor==b and disc or b end
+    local ok,result,why=pcall(pressNative,b,verify,anchor)
+    if not ok then return false,"виртуальный ввод недоступен" end
+    return result,why or (result and "виртуальный клик" or "нажатие отклонено")
+end
+local function baseButton()
+    local travel=pg:FindFirstChild("Travel")
+    local buttons=travel and travel:FindFirstChild("Buttons")
+    local base=buttons and buttons:FindFirstChild("Base")
+    local b=base and base:FindFirstChild("Button")
+    if b and b:IsA("GuiButton") then return b end
+end
+local function returnTree(now,spot,why,pad)
+    local char=player.Character
+    if farmAttemptSpot~=spot or farmAttemptChar~=char then
+        farmTravelState="idle";farmAttemptAt=nil
+    end
+    if farmTravelState=="verify" then
+        if now-farmAttemptAt<5 then return "Проверка телепорта к дереву…" end
+        farmTravelState="rejected"
+        print("[FARM] Training not confirmed after teleport")
+    end
+    if farmTravelState=="rejected" then return "Сервер не подтвердил телепорт • выкл/вкл для повтора" end
+    if now<farmNextTravel then return why or "Ожидание возврата…" end
+    if spot then
+        local h=char and char:FindFirstChildOfClass("Humanoid")
+        local root=char and char:FindFirstChild("HumanoidRootPart")
+        if not h or h.Health<=0 or not root then return "Ожидание персонажа" end
+        local target=spotFrame(spot)
+        local log=spot.Parent and spot.Parent:FindFirstChild("TrainingLog")
+        if log and (log:IsA("Model") or log:IsA("BasePart")) then
+            local centre=spotFrame(log).Position
+            local offset=Vector3.new(target.Position.X-centre.X,0,target.Position.Z-centre.Z)
+            if offset.Magnitude<0.15 and pad and pad:IsA("BasePart") then
+                offset=Vector3.new(pad.Position.X-centre.X,0,pad.Position.Z-centre.Z)
+            end
+            if offset.Magnitude<0.15 then
+                local forward=target.LookVector
+                offset=Vector3.new(-forward.X,0,-forward.Z)
+            end
+            if offset.Magnitude>=0.15 then
+                local radius=tonumber(log:GetAttribute("LogRadius")) or 2.8
+                local minimum=math.clamp(radius+2.5,4,8)
+                local current=Vector3.new(target.Position.X-centre.X,0,target.Position.Z-centre.Z).Magnitude
+                local extra=math.max(0,minimum-current)
+                target=target+offset.Unit*extra
+            end
+        end
+        -- Use the pad surface instead of spawning into the log.
+        local clearance=math.max(2.5,h.HipHeight+root.Size.Y/2)+0.35
+        local y=target.Position.Y
+        if pad and pad:IsA("BasePart") and math.abs(pad.Position.Y-y)<=8 then
+            y=math.max(y,pad.Position.Y+pad.Size.Y/2+clearance)
+        else
+            y=y+clearance
+        end
+        target=target+Vector3.new(0,y-target.Position.Y,0)
+        -- Recheck ownership against the live hierarchy immediately before moving.
+        if ownTraining()~=spot then return "База изменилась; повторный поиск" end
+        farmAttemptAt=now;farmAttemptSpot=spot;farmAttemptChar=char;farmTravelState="verify"
+        char:PivotTo(target*root.CFrame:ToObjectSpace(char:GetPivot()))
+        print("[FARM] Teleport to own TrainingSpot:",spot:GetFullName())
+        return "Телепорт к своему дереву…"
+    end
+    -- In a streamed world the plot may only appear after the normal Base travel.
+    local b=baseButton()
+    farmNextTravel=now+8
+    if not b then return why or "Кнопка «База» не найдена" end
+    local ok,blocked=pressNative(b,function() return baseButton()==b and not ownTraining() end)
+    if ok then return "База • ожидаю загрузку дерева…" end
+    return (why or "База")..": "..tostring(blocked)
+end
+task.spawn(function()
+    while alive do
+        if farmEnabled then
+            local ok,err=pcall(function()
+                local now=os.clock()
+                local spot,why,pad=ownTraining()
+                if not trainingHere(spot) then
+                    if lastTrainingTick>0 and now-lastTrainingTick<1.2 then return end
+                    farmStatus.Text=returnTree(now,spot,why,pad)
+                    return
+                end
+                farmTravelState="idle";farmNextTravel=now+1.2
+                if now-lastTrainingTick>=1 then
+                    sessionStats.chops=sessionStats.chops+1;lastTrainingTick=now
+                end
+                local reason
+                local pops=pg:FindFirstChild("TrainPops")
+                local seen={}
+                if pops then
+                    for _,pop in ipairs(pops:GetChildren()) do
+                        local b=pop.Name=="Pop" and pop:FindFirstChild("Button")
+                        if b then
+                            local mult,why=freeMultiplier(b)
+                            if mult then
+                                seen[b]=true
+                                local r=bonusSeen[b]
+                                if not r or r.mult~=mult then
+                                    r={mult=mult,step=0,nextAt=0,counted=false};bonusSeen[b]=r
+                                end
+                                if r.step<8 and now>=r.nextAt then
+                                    r.step=r.step+1
+                                    local pressed,method=attemptBonus(b,mult,r.step)
+                                    local confirmed=pressed and (method=="Activated" or method=="MouseButton1Click" or not shown(b))
+                                    if not pressed and (method=="нет размера кнопки" or method=="закрой F9" or method=="закрой меню Roblox") then
+                                        r.step=r.step-1;r.nextAt=os.clock()+0.2
+                                    else
+                                        r.nextAt=os.clock()+(confirmed and 0.7 or 0.18)
+                                    end
+                                    if confirmed and not r.counted then
+                                        r.counted=true;sessionStats.bonusClicks=sessionStats.bonusClicks+1
+                                    end
+                                    print("[FREE BONUS]",mult,"attempt",r.step,tostring(method),"sent",pressed)
+                                    reason=confirmed and ("нажат "..mult) or method
+                                    if pressed then break end
+                                elseif r.step>=8 and now>=r.nextAt then
+                                    r.step=0;r.nextAt=now+0.6
+                                    reason="бонус "..mult.." остался • повторяю"
+                                end
+                            elseif why then reason=reason or why end
+                        end
+                    end
+                end
+                for b,r in pairs(bonusSeen) do
+                    if not seen[b] and freeMultiplier(b)~=r.mult then bonusSeen[b]=nil end
+                end
+                farmStatus.Text="Тренировка активна | "..(reason or ("Нажатий: "..sessionStats.bonusClicks))
+            end)
+            if not ok and os.clock()-lastFarmLog>5 then
+                lastFarmLog=os.clock();farmStatus.Text="Автофарм: действие недоступно (F9)"
+                print("[FARM]",tostring(err))
+            end
+        end
+        task.wait(0.15)
+    end
+end)
+on(inputService.InputBegan,function(i,p)
+    if not p and i.KeyCode==Enum.KeyCode.RightShift then uiTheme.setMenuCollapsed(not uiTheme.menuCollapsed) end
+end)
+local dragStart, panelStart, dragType, touchInput
+on(title.InputBegan,function(i)
+    if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
+        dragStart=i.Position
+        panelStart=panel.Position
+        dragType=i.UserInputType
+        touchInput=i
+    end
+end)
+on(inputService.InputChanged,function(i)
+    if not dragStart then return end
+    if (dragType==Enum.UserInputType.MouseButton1 and i.UserInputType==Enum.UserInputType.MouseMovement)
+        or (dragType==Enum.UserInputType.Touch and i==touchInput) then
+        local d=i.Position-dragStart
+        local cam=workspace.CurrentCamera
+        local v=cam and cam.ViewportSize
+        if v then
+            local x=panelStart.X.Scale*v.X+panelStart.X.Offset+d.X
+            local y=panelStart.Y.Scale*v.Y+panelStart.Y.Offset+d.Y
+            panel.Position=UDim2.fromOffset(math.clamp(x,0,math.max(0,v.X-80)),math.clamp(y,0,math.max(0,v.Y-75)))
+        else panel.Position=UDim2.new(panelStart.X.Scale,panelStart.X.Offset+d.X,panelStart.Y.Scale,panelStart.Y.Offset+d.Y) end
+    end
+end)
+on(inputService.InputEnded,function(i)
+    if dragStart and ((dragType==Enum.UserInputType.MouseButton1 and i.UserInputType==Enum.UserInputType.MouseButton1) or i==touchInput) then
+        dragStart=nil;touchInput=nil
+    end
+end)
+on(copy.Activated,function()
+    if type(setclipboard)=="function" then
+        local ok=pcall(setclipboard,table.concat(history,"\n"))
+        say(ok and "Журнал скопирован" or "Не удалось скопировать")
+    else say("Буфер обмена недоступен") end
+end)
+local function int(s)
+    local n=tonumber(s)
+    if n and n>=0 and n<math.huge and n%1==0 then return n end
+end
+-- Numerical market income data supplied by the user (current game tables).
+local incomeBase={
+    ["Chicken"]={"Common",10},
+    ["Pigeon"]={"Common",11.5},
+    ["Hamster"]={"Common",13.5},
+    ["Bunny"]={"Common",16},
+    ["Frog"]={"Common",19},
+    ["Hedgehog"]={"Common",22.5},
+    ["Goat"]={"Uncommon",250},
+    ["Cow"]={"Uncommon",287.5},
+    ["Cat"]={"Uncommon",337.5},
+    ["Goldenretriver"]={"Uncommon",400},
+    ["Pig"]={"Uncommon",475},
+    ["Sheep"]={"Uncommon",562.5},
+    ["Llama"]={"Rare",6000},
+    ["Zebra"]={"Rare",6899.999999999999},
+    ["Kangaroo"]={"Rare",8100.000000000001},
+    ["Wolf"]={"Rare",9600},
+    ["Capybara"]={"Rare",11400},
+    ["Panda"]={"Rare",13500},
+    ["Bear"]={"Epic",120000},
+    ["Gorilla"]={"Epic",138000},
+    ["Tiger"]={"Epic",162000},
+    ["Lion"]={"Epic",192000},
+    ["Crocodile"]={"Epic",228000},
+    ["Rhino"]={"Epic",270000},
+    ["Elephant"]={"Legendary",2500000},
+    ["Mamoth"]={"Legendary",2875000},
+    ["Spinosaurus"]={"Legendary",3375000},
+    ["T-rex"]={"Legendary",4000000},
+    ["Triceratops"]={"Legendary",4750000},
+    ["Saber Tiger"]={"Legendary",5625000},
+    ["Kitsune"]={"Mythic",60000000},
+    ["Unicorn"]={"Mythic",69000000},
+    ["Pegasus"]={"Mythic",81000000},
+    ["Griffin"]={"Mythic",96000000},
+    ["Sphinx"]={"Mythic",114000000},
+    ["Yeti"]={"Mythic",135000000},
+    ["Minotaur"]={"Secret",1500000000},
+    ["Manticore"]={"Secret",1725000000},
+    ["Cerberus"]={"Secret",2025000000},
+    ["Hydra"]={"Secret",2400000000},
+    ["Kraken"]={"Secret",2850000000},
+    ["Basilisk"]={"Secret",3375000000},
+    ["Thunderbird"]={"Supreme",40000000000},
+    ["Simurgh"]={"Supreme",46000000000},
+    ["Firephoenix"]={"Supreme",54000000000},
+    ["Classicdragon"]={"Supreme",64000000000},
+    ["Leviathan"]={"Supreme",76000000000},
+    ["Fenrir"]={"Supreme",90000000000},
+    ["Azure Dragon"]={"Celestial",1000000000000},
+    ["White Tiger"]={"Celestial",1150000000000},
+    ["Vermilion Bird"]={"Celestial",1350000000000},
+    ["Black Tortoise"]={"Celestial",1600000000000},
+    ["Qilin"]={"Celestial",1900000000000},
+    ["Yellow Dragon"]={"Celestial",2250000000000},
+    ["Void Megalodon"]={"Cosmic",25000000000000},
+    ["Nebula Serpent"]={"Cosmic",28750000000000},
+    ["Solar Scarab"]={"Cosmic",33750000000000},
+    ["Eclipse Dragon"]={"Cosmic",40000000000000},
+    ["Aurora Mantis"]={"Cosmic",47500000000000},
+    ["Galaxy Colossus"]={"Cosmic",56250000000000},
+    ["Clockwork Fox"]={"Legendary",6250000000000},
+    ["Brass Owl"]={"Mythic",12500000000000},
+    ["Copper Komodo"]={"Secret",25000000000000},
+    ["Gearhorn Ram"]={"Supreme",50000000000000},
+    ["Piston Moose"]={"Celestial",100000000000000},
+    ["Brass Behemoth"]={"Cosmic",200000000000000},
+    ["Neon Lynx"]={"Legendary",25000000000000},
+    ["Cyber Raven"]={"Mythic",50000000000000},
+    ["Chrome Cobra"]={"Secret",100000000000000},
+    ["Holo Manta"]={"Supreme",200000000000000},
+    ["Cyber Gargoyle"]={"Celestial",400000000000000},
+    ["Glitch Wyrm"]={"Cosmic",800000000000000},
+    ["Mecha Hound"]={"Legendary",100000000000000},
+    ["Strike Wasp"]={"Mythic",200000000000000},
+    ["Bulwark Pangolin"]={"Secret",400000000000000},
+    ["Siege Stegosaur"]={"Supreme",800000000000000},
+    ["Fortress Crab"]={"Celestial",1600000000000000},
+    ["Omega Dragon"]={"Cosmic",3200000000000000},
+    ["Overload Raiju"]={"Legendary",400000000000000},
+    ["Codex Coatl"]={"Mythic",800000000000000},
+    ["Firewall Komainu"]={"Secret",1600000000000000},
+    ["Prototype Sleipnir"]={"Supreme",3200000000000000},
+    ["Root Stag"]={"Celestial",6400000000000000},
+    ["Mainframe Dragon"]={"Cosmic",1.28e+16},
+    ["Ramjet Aries"]={"Legendary",1600000000000000},
+    ["Apogee Griffin"]={"Mythic",3200000000000000},
+    ["Scorpius Lancer"]={"Secret",6400000000000000},
+    ["Ursa Dreadnought"]={"Supreme",1.28e+16},
+    ["Atlas Behemoth"]={"Celestial",2.56e+16},
+    ["Supernova Phoenix"]={"Cosmic",5.12e+16},
+    ["Fractal Raptor"]={"Legendary",6400000000000000},
+    ["Superposition Panther"]={"Mythic",1.28e+16},
+    ["Tesseract Rhino"]={"Secret",2.56e+16},
+    ["Singularity Silverback"]={"Supreme",5.12e+16},
+    ["Wavefunction Kraken"]={"Celestial",1.024e+17},
+    ["Singularity Hydra"]={"Cosmic",2.048e+17},
+    ["Comet Jackal"]={"Legendary",2.56e+16},
+    ["Moonbone Vulture"]={"Mythic",5.12e+16},
+    ["Graviton Bull"]={"Secret",1.02e+17},
+    ["Planetback Turtle"]={"Supreme",2.05e+17},
+    ["Starlure Anglerfish"]={"Celestial",4.1e+17},
+    ["Black Hole Cyclops"]={"Cosmic",8.19e+17},
+    ["Snowy Owl"]={"Secret",1500000000},
+    ["Blizzard Seal"]={"Celestial",1000000000000},
+    ["Crystal Dragon"]={"Celestial",1000000000000},
+    ["Santa's Warbear"]={"Cosmic",25000000000000},
+    ["Aurora Whale"]={"Cosmic",2500000000000000},
+    ["Soldier Tiger"]={"Cosmic",5e+17},
+}
+local mutationFactor={
+    ["Normal"]=1,
+    ["Sugarplum"]=1.1,
+    ["Shiny"]=1.4,
+    ["Wet"]=1.4,
+    ["Bloom"]=1.6,
+    ["Electric"]=1.8,
+    ["Chocolate"]=1.9,
+    ["Gold"]=2,
+    ["Toxic"]=2.5,
+    ["Gingerbread"]=7.5,
+    ["Candy Cane"]=3,
+    ["Diamond"]=4,
+    ["Rainbow"]=6,
+    ["Volcanic"]=10,
+    ["Dark Matter"]=10,
+    ["Frozen"]=12,
+    ["Void"]=20,
+    ["Astral"]=40,
+    ["Nebula"]=45,
+    ["Divine"]=50,
+    ["Glitched"]=100,
+    ["Jolly"]=75,
+    ["Aurora"]=150,
+}
+local function offlineIncome(tier,mutation,giant,name)
+    local b=incomeBase[name]
+    if not b or b[1]~=tier then return nil end
+    local multiplier=1
+    local seen={}
+    for part in tostring(mutation or "Normal"):gmatch("[^+]+") do
+        part=part:gsub("^%s+",""):gsub("%s+$","")
+        local f=mutationFactor[part]
+        if not f then return nil end
+        if not seen[part] then multiplier=multiplier*f;seen[part]=true end
+    end
+    local g=tonumber(giant) or 0
+    if g~=g or g<0 or g>1000 or (g>0 and g<100) then return nil end
+    local scale=g>0 and (2+8*(g-100)/900) or 1
+    local value=b[2]*multiplier*scale
+    if value~=value or value>=math.huge then return nil end
+    return math.max(1,math.floor(value+0.5))
+end
+local function resolveIncome() return offlineIncome end
+local function formatIncome(n)
+    for i=#units,1,-1 do
+        local u=units[i]
+        if n>=unitValues[u] then return string.format("%.2f%s/s",n/unitValues[u],u) end
+    end
+    return string.format("%.0f/s",n)
+end
+local function petInventory()
+    local result={}
+    local bp=player:FindFirstChildOfClass("Backpack")
+    local function read(container,equipped)
+        if not container then return end
+        for _,tool in ipairs(container:GetChildren()) do
+            if tool:IsA("Tool") then
+                local id=tool:GetAttribute("PetId")
+                if type(id)=="string" and id~="" then
+                    result[id]={id=id,tool=tool,equipped=equipped,locked=tool:GetAttribute("Locked")==true,
+                        Name=tool:GetAttribute("PetSpecies"),Tier=tool:GetAttribute("PetTier"),
+                        Mutation=tool:GetAttribute("PetMutation") or "Normal",Giant=tonumber(tool:GetAttribute("PetGiant")) or 0,Income=tool:GetAttribute("PetIncome")}
+                end
+            end
+        end
+    end
+    read(bp,false);read(player.Character,true)
+    return result
+end
+local function samePet(a,b)
+    return type(a)=="table" and type(b)=="table" and a.Name==b.Name and a.Tier==b.Tier
+        and (a.Mutation or "Normal")== (b.Mutation or "Normal") and (tonumber(a.Giant) or 0)==(tonumber(b.Giant) or 0)
+end
+local function protectionReason(item,threshold)
+    if not threshold then return nil end
+    local income=item and item.Income
+    if type(income)~="number" or income~=income or income<=0 or income>=math.huge then
+        return "доход неизвестен"
+    end
+    if income>=threshold then return "доход "..formatIncome(income) end
+    return nil
+end
+local function stockCount()
+    local n=0
+    for _,r in ipairs(resaleRecords) do
+        if (not r.old or oldResaleEnabled) and (r.state=="queued" or r.state=="listed" or r.state=="listing" or r.state=="returning") then n=n+1 end
+    end
+    return n
+end
+local function oldStockCount()
+    local n=0
+    for _,r in ipairs(resaleRecords) do
+        if r.old and (r.state=="queued" or r.state=="listing" or r.state=="returning" or r.state=="listed") then n=n+1 end
+    end
+    return n
+end
+local function renderResale()
+    local queued,listed,manual,protected=0,0,0,0
+    for _,r in ipairs(resaleRecords) do
+        if r.state=="queued" or r.state=="returning" then queued=queued+1
+        elseif r.state=="listed" or r.state=="listing" then listed=listed+1
+        elseif r.state=="manual" then manual=manual+1
+        elseif r.state=="protected" then protected=protected+1 end
+    end
+    resaleStatus.Text="Очередь: "..queued.."  |  На рынке: "..listed.."\nЗащищено: "..protected.."  |  Проверить: "..manual
+end
+renderResale()
+local function config()
+    local c={active={},resale=resaleEnabled,oldResale=oldResaleEnabled}
+    if c.resale and protectEnabled then
+        local n=tonumber((boxes.protectAmount.Text:gsub(",",".")))
+        if not n or n~=n or n<=0 or n*unitValues[protectUnit]>=math.huge then return nil end
+        c.protectIncome=n*unitValues[protectUnit]
+    end
+    if c.resale then
+        for _,k in ipairs({"resaleCheapMax","resaleCheapPrice","resaleCosmicPrice","resaleWait","resaleStock","resaleSlots"}) do
+            c[k]=int(boxes[k].Text)
+            if not c[k] or c[k]<1 then return nil end
+        end
+        if c.resaleWait<60 or c.resaleStock>100 or c.resaleSlots>10 or c.resaleCheapPrice<=c.resaleCheapMax then return nil end
+    end
+    for _,k in ipairs({"reserve","budget","limit","pages","giant","batch"}) do
+        c[k]=int(boxes[k].Text)
+        if not c[k] then return nil end
+    end
+    c.minIncome=0
+    c.incomePriority=false
+    if incomeEnabled then
+        local amount=tonumber((boxes.incomeAmount.Text:gsub(",",".")))
+        if not amount or amount~=amount or amount<=0 or amount>=math.huge then return nil end
+        c.minIncome=amount*unitValues[unitChoice]
+        if c.minIncome>=math.huge then return nil end
+        c.incomePriority=incomePriority
+    end
+    c.delay=tonumber(boxes.delay.Text)
+    if not c.delay or c.delay<0.8 or c.delay>60 or c.batch<0 or c.batch>10 or c.pages<0 or c.pages>100 then return nil end
+    for i=#tiers,1,-1 do
+        local t=tiers[i]
+        local n=int(boxes[t].Text)
+        if not n then return nil end
+        if n>0 then c.active[#c.active+1]={tier=t,max=n,kind="Pet",key="Pet:"..t} end
+    end
+    for _,kind in ipairs(extraKinds) do
+        if extraEnabled[kind] then
+            local added={}
+            local function add(t,n)
+                if n==nil or n<0 then return false end
+                if n>0 and t~="" then
+                    if added[t] then return false end
+                    added[t]=true
+                    c.active[#c.active+1]={tier=t,max=n,kind=kind,key=kind..":"..t}
+                end
+                return true
+            end
+            for _,t in ipairs(extraNames[kind]) do
+                if selected[kind][t] and not add(t,int(boxes[kind..":"..t].Text)) then return nil end
+            end
+            local t=boxes[kind.."Custom"].Text:match("^%s*(.-)%s*$")
+            local p=int(boxes[kind.."CustomPrice"].Text)
+            if not p or (p>0 and t=="") or not add(t,p) then return nil end
+        end
+    end
+    if #c.active==0 and not c.resale then return nil end
+    return c
+end
+local function run(c,preview)
+    local myGeneration=runGeneration
+    local function isActive() return alive and running and runGeneration==myGeneration end
+    local calcIncome
+    if c.minIncome>0 or c.incomePriority then
+        calcIncome=resolveIncome()
+        if not calcIncome then stop("Доход недоступен в Xeno. Фильтр не запущен.");return end
+    end
+    local spent,count,found=0,0,0
+    local petCycles,lastAuditCycle=0,0
+    local lastAuditAt=os.clock()
+    local pendingCeiling,pendingObserved
+    if not balance() then stop("Атрибут TimePoints недоступен");return end
+    local nextList={}
+    local requestToken,requestCount={},0
+    local buyBackoff={Pet=0,Egg=0,Fruit=0,Sale=0}
+    local kindUntil={Pet=0,Egg=0,Fruit=0,Sale=0}
+    local kindWait={Pet=0,Egg=0,Fruit=0,Sale=0}
+    local kindLast={Pet=-100,Egg=-100,Fruit=-100,Sale=-100}
+    local buyBusy=false
+    local txIssued,txServing,txWaiting=0,1,0
+    local baseGap=math.max(0.8,c.delay)
+    local gap=baseGap
+    local nextGlobal=0
+    local goodStreak=0
+    local lastWaitKind,lastWaitTime=nil,-100
+    local ticketIssued,ticketServing=0,1
+    local stats={Pet={active=0,lists=0,matches=0,buys=0},Egg={active=0,lists=0,matches=0,buys=0},Fruit={active=0,lists=0,matches=0,buys=0}}
+    local kinds=0
+    for _,q in ipairs(c.active) do
+        if stats[q.kind].active==0 then kinds=kinds+1 end
+        stats[q.kind].active=stats[q.kind].active+1
+    end
+    -- Restore bounded parallel reads for pet-only runs; fall back on server throttling.
+    local readCap=#c.active>0 and 3 or 1
+    local previewRaw,previewMatched={},{}
+    local rawCount,matchCount=0,0
+    print("[CONFIG]","budget",c.budget,"reserve",c.reserve,"balance",balance(),"minimum income",c.minIncome,"parallel reads",readCap)
+    print("[ACTIVE] Pet",stats.Pet.active,"Egg",stats.Egg.active,"Fruit",stats.Fruit.active,"Resale",c.resale,"stock",stockCount())
+    say("Запуск: категорий "..#c.active.." | перепродажа "..(c.resale and "ВКЛ" or "ВЫКЛ").." | P "..balance())
+    local bought,skipUntil,previewSeen={},{},{}
+    local mail,done,marks,errors={},{},{},{}
+    local refreshPage,processingFruit={},{}
+    local seq=0
+    local listMs,buyMs,laterN,goneN,unknownN=0,0,0,0,0
+    local unknownSeen={}
+    local listN,buyN=0,0
+    local function available()
+        local live=balance()
+        if not live then return nil end
+        -- Reconcile on a fresh replicated balance, including credits from sales.
+        if pendingCeiling and (live<=pendingCeiling or live~=pendingObserved) then
+            pendingCeiling=nil;pendingObserved=nil
+        end
+        return pendingCeiling and math.min(live,pendingCeiling) or live
+    end
+    local function remaining()
+        if not preview and c.limit>0 and count>=c.limit then return 0 end
+        local live=available()
+        if not live then return 0 end
+        local left=c.budget==0 and math.huge or c.budget-spent
+        return math.max(0,math.min(left,live-c.reserve))
+    end
+    local function showCoverage()
+        if not alive or not gui.Parent then return end
+        local s={}
+        for _,k in ipairs({"Pet","Egg","Fruit"}) do
+            local v=stats[k]
+            s[#s+1]=({Pet="Петы",Egg="Яйца",Fruit="Фрукты"})[k].." "..v.active.." вид. / "..v.buys.." куп."..(kindUntil[k]>os.clock() and " ⏸" or "")
+        end
+        coverage.Text=table.concat(s,"  •  ").."\nПотоки "..readCap.." | List "..math.floor(listMs).."мс | Buy "..math.floor(buyMs).."мс | Gone "..goneN..(c.resale and (" | "..math.min(3,petCycles-lastAuditCycle).."/3") or "")
+    end
+    local lastGateLog=-100
+    local function waitGate()
+        if os.clock()-lastGateLog>=5 then
+            local why
+            if player:GetAttribute("MarketPending")==true then why="MarketPending: сервер завершает операцию"
+            elseif nextGlobal-os.clock()>2 then why="Пауза сервера: "..string.format("%.1f",nextGlobal-os.clock()).." сек"
+            end
+            if why then lastGateLog=os.clock();say(why);print("[BLOCKED]",why) end
+        end
+        task.wait(0.05)
+    end
+    local function ask(kind,...)
+        local action=select(1,...)
+        local tier=action=="list" and (select(2,...)..":"..select(4,...)) or nil
+        if tier then
+            while isActive() and math.max(nextList[tier] or 0,kindUntil[kind])>os.clock() do task.wait(0.05) end
+            if not isActive() then return nil,"Stopped" end
+            ticketIssued=ticketIssued+1
+            local ticket=ticketIssued
+            while isActive() and (ticket~=ticketServing or buyBusy or txWaiting>0 or requestCount>=readCap or player:GetAttribute("MarketPending")==true or os.clock()<nextGlobal) do waitGate() end
+            if not isActive() then return nil,"Stopped" end
+            ticketServing=ticketServing+1
+            if os.clock()<kindUntil[kind] then return nil,"KindPause" end
+        elseif not tier then
+            if os.clock()<math.max(buyBackoff[kind],kindUntil[kind]) then return nil,"BuyCooldown" end
+            txIssued=txIssued+1;txWaiting=txWaiting+1
+            local tx=txIssued
+            while isActive() and (tx~=txServing or buyBusy or requestCount>0 or player:GetAttribute("MarketPending")==true or os.clock()<nextGlobal) do waitGate() end
+            txWaiting=txWaiting-1
+            if not isActive() then return nil,"Stopped" end
+            txServing=txServing+1
+            if os.clock()<math.max(buyBackoff[kind],kindUntil[kind]) then return nil,"BuyCooldown" end
+            buyBusy=true
+        end
+        if not isActive() then return nil,"Stopped" end
+        if env.DanzlerMarketPending and env.DanzlerMarketPending~=requestToken then
+            if not tier then buyBusy=false end
+            return nil,"LocalBusy"
+        end
+        local before,rawBefore
+        if action=="buy" then
+            before=available();rawBefore=balance()
+            if not before or (select(4,...) or math.huge)>remaining() then buyBusy=false;return nil,"BalanceChanged" end
+        end
+        if action=="sell" then
+            local handle=select(2,...)
+            local item=petInventory()[handle]
+            if not item or item.locked or item.equipped or protectionReason(item,c.protectIncome) then
+                buyBusy=false
+                return nil,"Protected"
+            end
+        end
+        requestCount=requestCount+1
+        env.DanzlerMarketPending=requestToken
+        local began=os.clock()
+        nextGlobal=began+(tier and readCap>1 and math.max(0.3,baseGap/readCap) or gap)
+        if tier then nextList[tier]=began+c.delay end
+        local ok,r=pcall(function(...) return market:InvokeServer(...) end,...)
+        requestCount=requestCount-1
+        if requestCount==0 and env.DanzlerMarketPending==requestToken then env.DanzlerMarketPending=nil end
+        local elapsed=(os.clock()-began)*1000
+        if tier then listN=listN+1;listMs=listN==1 and elapsed or (listMs*0.8+elapsed*0.2)
+        else buyBusy=false;buyN=buyN+1;buyMs=buyN==1 and elapsed or (buyMs*0.8+elapsed*0.2) end
+        sessionStats.listMs=listMs;sessionStats.buyMs=buyMs
+        if not ok or type(r)~="table" then return nil,tostring(r) end
+        if r.code=="Later" or r.code=="Busy" then
+            laterN=laterN+1;goodStreak=0
+            if readCap>1 then readCap=1;print("[RATE] Server pause: switching to serial mode") end
+            print("[WAIT]",action,tier or "purchase",r.code,"retryAfter",r.retryAfter or r.wait or "none")
+            local hint=tonumber(r.retryAfter or r.wait)
+            local pause=3
+            if hint and hint==hint and hint>0 and hint<120 then pause=math.max(baseGap,hint) end
+            -- Honor the server's requested pause globally, then defer the affected kind longer.
+            nextGlobal=math.max(nextGlobal,os.clock()+pause)
+            local repeated=os.clock()-kindLast[kind]<15
+            kindWait[kind]=repeated and math.max(pause,math.min(60,kindWait[kind]*1.3)) or pause
+            kindLast[kind]=os.clock()
+            kindUntil[kind]=math.max(kindUntil[kind],os.clock()+kindWait[kind])
+            if lastWaitKind and lastWaitKind~=kind and os.clock()-lastWaitTime<30 then
+                gap=math.max(baseGap,math.min(12,gap*1.5))
+            end
+            lastWaitKind,lastWaitTime=kind,os.clock()
+        elseif r.ok then
+            kindWait[kind]=math.max(0,kindWait[kind]*0.9)
+            goodStreak=goodStreak+1
+            if goodStreak>=12 then
+                gap=math.max(baseGap,gap*0.9)
+                if readCap<3 and os.clock()-lastWaitTime>=20 and #c.active>0 then
+                    readCap=readCap+1;print("[RATE] Recovery: parallel reads",readCap)
+                end
+                goodStreak=0
+            end
+        end
+        if r.code=="Gone" then goneN=goneN+1 end
+        return r,r.code,before,rawBefore
+    end
+    local function quotaReached()
+        return (c.limit>0 and count>=c.limit) or (c.budget>0 and spent>=c.budget)
+    end
+    local function resalePrice(e,kind)
+        if not c.resale or kind~="Pet" then return nil end
+        local p=e.Tier=="Cosmic" and c.resaleCosmicPrice or (e.Price<=c.resaleCheapMax and c.resaleCheapPrice or nil)
+        if p and p>e.Price then return p end
+    end
+    local nextResale=0
+    local saleSlotsFull=false
+    local trackingPurchase=false
+    local preferredHandle
+    
+    local function auditDue()
+        return petCycles-lastAuditCycle>=3 or os.clock()-lastAuditAt>=15
+    end
+    local pendingTracking={}
+    local function pendingMatch(e)
+        for _,item in ipairs(pendingTracking) do
+            if samePet(item.entry,e) then return true end
+        end
+        return false
+    end
+    local function resolveTracked(item,nowBag)
+        local e,beforeBag,price=item.entry,item.beforeBag,item.price
+        local known={}
+        for _,r in ipairs(resaleRecords) do known[r.handle]=true end
+        local newId,newCount=nil,0
+        for id,pet in pairs(nowBag) do
+            if not beforeBag[id] and not known[id] and samePet(pet,e) and not pet.equipped and not pet.locked then newId=id;newCount=newCount+1 end
+        end
+        if newCount==1 then
+            local pet=nowBag[newId]
+            local why=protectionReason(pet,c.protectIncome)
+            -- PetIncome may replicate later than the tool itself. Wait for it, without blocking buying.
+            if why=="доход неизвестен" and os.clock()<item.deadline then return false end
+            resaleRecords[#resaleRecords+1]={handle=newId,Name=e.Name,Tier=e.Tier,Mutation=e.Mutation or "Normal",Giant=tonumber(e.Giant) or 0,cost=e.Price,price=price,Income=type(pet.Income)=="number" and pet.Income==pet.Income and pet.Income>0 and pet.Income<math.huge and pet.Income or nil,state=why and "protected" or "queued",protection=why,queuedAt=os.time()}
+            renderResale();save()
+            if why then record("Защищён "..e.Name.." — "..why);print("[PROTECTED]",e.Name,why)
+            else nextResale=0;preferredHandle=newId;print("[RESALE TRACKED]",e.Name,newId,price) end
+            return true
+        elseif newCount>1 or os.clock()>=item.deadline then
+            record("Продажа: не удалось однозначно определить покупку "..e.Name)
+            return true
+        end
+        return false
+    end
+    local function trackBought(e,beforeBag,price)
+        if not beforeBag or not price then return end
+        local item={entry=e,beforeBag=beforeBag,price=price,deadline=os.clock()+4}
+        if not resolveTracked(item,petInventory()) then
+            pendingTracking[#pendingTracking+1]=item
+            print("[TRACK QUEUE]",e.Name,"waiting for inventory replication")
+        end
+    end
+    if c.resale and not preview then
+        task.spawn(function()
+            while isActive() do
+                if #pendingTracking>0 then
+                    local bag=petInventory()
+                    for i=#pendingTracking,1,-1 do
+                        if resolveTracked(pendingTracking[i],bag) then table.remove(pendingTracking,i) end
+                    end
+                end
+                task.wait(0.1)
+            end
+            if alive and runGeneration==myGeneration then
+                for _,item in ipairs(pendingTracking) do record("Продажа: остановлена до получения "..item.entry.Name) end
+            end
+        end)
+    end
+    local function resaleService(preferred,audit,forced)
+        if preview or not c.resale or not isActive() or (not preferred and not forced and os.clock()<nextResale) or os.clock()<kindUntil.Sale then return end
+        nextResale=os.clock()+5
+        if stockCount()==0 and not c.oldResale and not statsRefreshRequested then lastAuditCycle=petCycles;lastAuditAt=os.clock();return end
+        local mine,code=ask("Sale","mine",true)
+        if not mine or not mine.ok or type(mine.listings)~="table" then
+            print("[RESALE] mine:",tostring(code))
+            return
+        end
+        local now=type(mine.now)=="number" and mine.now or os.time()
+        saleSlotsFull=#mine.listings>=math.min(10,c.resaleSlots)
+        sessionStats.marketCount=#mine.listings;sessionStats.marketAt=os.clock();statsRefreshRequested=false;refreshStats()
+        local byId={}
+        for _,l in ipairs(mine.listings) do if type(l.Id)=="string" then byId[l.Id]=l end end
+        local bag=petInventory()
+        local dirty=false
+        if c.oldResale and not preferred and not trackingPurchase and #pendingTracking==0 and #mine.listings<math.min(10,c.resaleSlots) and oldStockCount()<c.resaleStock then
+            local eligible={}
+            for _,q in ipairs(c.active) do if q.kind=="Pet" then eligible[q.tier]=true end end
+            local known={}
+            for _,r in ipairs(resaleRecords) do known[r.handle]=true end
+            -- Keep fresh purchases ahead of old inventory. Never list equipped or locked pets.
+            local old
+            for id,item in pairs(bag) do
+                if eligible[item.Tier] and not known[id] and not item.equipped and not item.locked and item.Mutation~="Gingerbread" and type(item.Name)=="string" then
+                    local why=protectionReason(item,c.protectIncome)
+                    if why then
+                        resaleRecords[#resaleRecords+1]={handle=id,Name=item.Name,Tier=item.Tier,Mutation=item.Mutation,Giant=item.Giant,old=true,state="protected",protection=why}
+                        known[id]=true;dirty=true
+                        record("Защищён старый "..item.Name.." — "..why)
+                    elseif not old or id<old.id then old=item end
+                end
+            end
+            if old then
+                resaleRecords[#resaleRecords+1]={handle=old.id,Name=old.Name,Tier=old.Tier,Mutation=old.Mutation,Giant=old.Giant,old=true,price=old.Tier=="Cosmic" and c.resaleCosmicPrice or c.resaleCheapPrice,state="queued",queuedAt=os.time()}
+                dirty=true;print("[RESALE OLD]",old.Name,old.id)
+            end
+        end
+        for _,r in ipairs(resaleRecords) do
+            if r.state=="listing" then
+                local match,n=nil,0
+                for _,l in ipairs(mine.listings) do
+                    if type(l.Id)=="string" and type(r.previousIds)=="table" and not r.previousIds[l.Id] and l.Currency=="Points" and l.Price==r.price and l.Item and l.Item.Kind=="Pet" and samePet(l.Item,r) then match=l;n=n+1 end
+                end
+                if n==1 and not bag[r.handle] then r.listingId=match.Id;r.listedAt=r.sentAt or now;r.state="listed";r.previousIds=nil;dirty=true
+                elseif n>1 or now-(r.sentAt or now)>30 then r.state="manual";dirty=true;record("Продажа: объявление не подтверждено "..r.Name) end
+            elseif r.state=="listed" then
+                local l=byId[r.listingId]
+                if not l then
+                    if bag[r.handle] and samePet(bag[r.handle],r) then r.state="queued";r.queuedAt=os.time();r.listingId=nil
+                    else r.state="closed" end
+                    dirty=true
+                end
+            elseif r.state=="returning" then
+                if bag[r.handle] and samePet(bag[r.handle],r) then
+                    r.state="queued";r.queuedAt=os.time();r.listingId=nil;dirty=true
+                elseif now-(r.cancelAt or now)>30 then r.state="manual";dirty=true end
+            end
+        end
+        -- Re-check persisted queues, including pets returned from Waiting.
+        for _,r in ipairs(resaleRecords) do
+            local item=r.state=="queued" and bag[r.handle]
+            if item and samePet(item,r) then
+                local why=protectionReason(item,c.protectIncome)
+                if why then
+                    r.state="protected";r.protection=why;dirty=true
+                    record("Защищён "..r.Name.." — "..why)
+                end
+            end
+        end
+        if dirty then renderResale();save() end
+        -- Do not create another ambiguous listing while an earlier one is unresolved.
+        for _,r in ipairs(resaleRecords) do if r.state=="listing" then return end end
+        -- Maintenance is deliberately separate from normal buy -> list transactions.
+        -- Inspect all tracked listings; rotate at most one per pass to keep buying responsive.
+        if audit then
+        lastAuditCycle=petCycles-lastAuditCycle>=3 and lastAuditCycle+3 or petCycles;lastAuditAt=os.clock()
+        print("[AUDIT]",petCycles,"purchases; listings",#mine.listings)
+        local due
+        for _,r in ipairs(resaleRecords) do
+            local l=r.state=="listed" and byId[r.listingId]
+            if l and (not r.old or c.oldResale) and l.Step=="Open" and l.Shown==false and (tonumber(l.Ahead) or 0)==0 and l.Currency=="Points" and l.Price==r.price and l.Item and l.Item.Kind=="Pet" and samePet(l.Item,r)
+                and now-(r.listedAt or now)>=c.resaleWait then
+                if not due or (r.listedAt or now)<(due.listedAt or now) then due=r end
+            end
+        end
+        if due then
+            local r=due
+            r.state="returning";r.cancelAt=now;save()
+            local response,reason=ask("Sale","cancel",r.listingId)
+            if reason=="Sold" then
+                r.state="closed"
+            elseif reason=="Returned" then
+                -- Only relist the exact returned ID; never substitute an identical pet.
+                record("Waiting: снят "..r.Name.." — перевыставление")
+                renderResale();save()
+                local deadline=os.clock()+1.2
+                repeat
+                    local item=petInventory()[r.handle]
+                    if item and samePet(item,r) and not item.locked and not item.equipped then
+                        local why=protectionReason(item,c.protectIncome)
+                        r.state=why and "protected" or "queued";r.protection=why;r.queuedAt=os.time();r.listingId=nil
+                        if why then record("Защищён "..r.Name.." — "..why);renderResale();save();return end
+                        save()
+                        return resaleService(r.handle,false,true)
+                    end
+                    if os.clock()<deadline then task.wait(0.1) end
+                until not isActive() or os.clock()>=deadline
+                -- Replication can be delayed; the next ordinary sale pass reconciles it.
+                nextResale=os.clock()+1
+                return
+            else
+                r.state="listed"
+                -- Keep the original listing age on retryable errors.
+                if reason~="Later" and reason~="Busy" and reason~="BuyCooldown" and reason~="LocalBusy" and reason~="Stopped" then r.listedAt=now end
+            end
+            record("Продажа: "..r.Name.." снятие: "..tostring(reason))
+            renderResale();save()
+            return
+        end
+        end
+        if saleSlotsFull then
+            print("[RESALE] slots full",#mine.listings,"— purchases remain enabled")
+            return
+        end
+        local candidate
+        for _,r in ipairs(resaleRecords) do
+            local item=r.state=="queued" and bag[r.handle]
+            if item and not item.equipped and not item.locked and samePet(item,r) and not protectionReason(item,c.protectIncome) and r.Mutation~="Gingerbread" and type(r.price)=="number"
+                and ((r.old and c.oldResale) or (not r.old and type(r.cost)=="number" and r.price>r.cost)) then
+                if r.handle==preferred or not candidate or (candidate.handle~=preferred and ((candidate.old and not r.old) or ((candidate.old==true)==(r.old==true) and (r.queuedAt or 0)<(candidate.queuedAt or 0)))) then candidate=r end
+            end
+        end
+        if not candidate then return end
+        local r=candidate
+        r.state="listing";r.sentAt=now;r.previousIds={}
+        for id,_ in pairs(byId) do r.previousIds[id]=true end
+        save()
+        local response,reason=ask("Sale","sell",r.handle,"Pet","Points",r.price)
+        if reason=="Listed" then
+            record("Выставлено "..r.Name.." за "..r.price.." P");nextResale=os.clock()+baseGap
+            saleSlotsFull=#mine.listings+1>=math.min(10,c.resaleSlots)
+            sessionStats.listed=sessionStats.listed+1
+            refreshStats()
+            print("[CYCLE] Listed",r.Name,r.price,"P")
+        elseif reason=="Protected" then
+            r.state="protected";r.previousIds=nil;r.protection="повторная проверка перед продажей"
+            record("Защищён "..r.Name.." — проверка перед продажей")
+        elseif reason=="Later" or reason=="Busy" or reason=="BuyCooldown" or reason=="LocalBusy" or reason=="Stopped" then
+            r.state="queued";r.previousIds=nil
+        else
+            r.state="manual";record("Продажа не подтверждена: "..r.Name.." "..tostring(reason))
+        end
+        renderResale();save()
+    end
+    local function worker(q,idx)
+        local t=q.key
+        local page,maxPages=1,1
+        local retries=0
+        while isActive() do
+            while isActive() and (mail[t] or processingFruit[t] or (not preview and remaining()<1)) do task.wait(0.05) end
+            if not isActive() then break end
+            local refreshed=false
+            if refreshPage[t] then page=refreshPage[t];refreshPage[t]=nil;refreshed=true end
+            local r,code=ask(q.kind,"list",q.kind,"Points",q.tier,page)
+            if not isActive() then break end
+            if r and r.ok and type(r.entries)=="table" then
+                errors[t]=nil
+                stats[q.kind].lists=stats[q.kind].lists+1
+                if stats[q.kind].lists==1 then print("[LIST]",q.kind,q.tier,"entries",#r.entries) end
+                retries=0
+                local totalPages=type(r.pages)=="number" and r.pages==r.pages and r.pages<math.huge and math.max(1,math.floor(r.pages)) or page
+                maxPages=c.pages==0 and totalPages or math.min(c.pages,totalPages)
+                seq=seq+1
+                mail[t]={q=q,r=r,page=page,seq=seq,received=os.clock(),refreshed=refreshed}
+                if preview and page>=maxPages then break end
+                page=page%maxPages+1
+            elseif code=="KindPause" then
+                if refreshed then refreshPage[t]=page end
+                task.wait(0.05)
+            else
+                if code=="Stopped" then break end
+                if refreshed then refreshPage[t]=page end
+                retries=retries+1
+                errors[t]=(code=="Later" or code=="Busy") and "пауза" or tostring(code):sub(1,18)
+                if code=="Later" or code=="Busy" then
+                    nextList[t]=math.max(nextList[t] or 0,kindUntil[q.kind])
+                else nextList[t]=math.max(nextList[t] or 0,os.clock()+2) end
+                showCoverage()
+                if preview and retries>=5 then break end
+            end
+        end
+        done[t]=true
+    end
+    for i,q in ipairs(c.active) do
+        local tier,idx=q,i
+        task.spawn(function()
+            local ok,err=pcall(worker,tier,idx)
+            if not ok then
+                errors[tier.key]=tostring(err):sub(1,18);done[tier.key]=true;showCoverage()
+            end
+        end)
+    end
+    local lastSearchLog=-100
+    local function process(job)
+        local q,r=job.q,job.r
+        local t=q.key
+        local rawMin,rawN
+        rawN=0
+        if preview then
+            for _,e in ipairs(r.entries) do
+                if type(e)=="table" and type(e.Id)=="string" and e.Mine==false and e.Currency=="Points" and e.Tier==q.tier and type(e.Price)=="number" and e.Price>0 and e.Price<math.huge then
+                    rawN=rawN+1;rawMin=not rawMin and e.Price or math.min(rawMin,e.Price)
+                    if not previewRaw[e.Id] then previewRaw[e.Id]=true;rawCount=rawCount+1 end
+                end
+            end
+        end
+        local pet=q.kind=="Pet"
+        local useIncome=pet and calcIncome
+        local matches,seen,incomes={},{},{}
+        for _,e in ipairs(r.entries) do
+            if type(e)=="table" and type(e.Id)=="string" and not bought[e.Id] and not seen[e.Id]
+                and (not preview or not previewSeen[e.Id])
+                and (not skipUntil[e.Id] or skipUntil[e.Id]<=os.clock())
+                and e.Mine==false and e.Currency=="Points" and e.Tier==q.tier
+                and type(e.Price)=="number" and int(e.Price) and e.Price>0 and e.Price<=q.max
+                and (not(type(r.now)=="number" and type(e.EndsAt)=="number") or e.EndsAt>r.now+math.max(0,os.clock()-job.received))
+                and (not pet or (tonumber(e.Giant) or 0)>=c.giant)
+                and (preview or not pet or not c.resale or not pendingMatch(e)) then
+                seen[e.Id]=true
+                local value
+                if useIncome then
+                    local ok,n=pcall(calcIncome,e.Tier,e.Mutation,tonumber(e.Giant) or 0,e.Name)
+                    if ok and type(n)=="number" and n==n and n>0 and n<math.huge then value=n
+                    elseif not unknownSeen[e.Id] then
+                        unknownSeen[e.Id]=true;unknownN=unknownN+1
+                        print("[INCOME UNKNOWN]",e.Name,e.Tier,e.Mutation,e.Giant)
+                    end
+                end
+                if not useIncome or (value and value>=c.minIncome) then
+                    incomes[e.Id]=value
+                    matches[#matches+1]=e
+                end
+            end
+        end
+        table.sort(matches,function(a,b)
+            if pet and c.incomePriority and incomes[a.Id]~=incomes[b.Id] then return (incomes[a.Id] or 0)>(incomes[b.Id] or 0) end
+            if a.Price==b.Price then return (tonumber(a.EndsAt) or 0)>(tonumber(b.EndsAt) or 0) end
+            return a.Price<b.Price
+        end)
+        if preview then
+            local affordable=0
+            for _,e in ipairs(matches) do
+                if not previewMatched[e.Id] then previewMatched[e.Id]=true;matchCount=matchCount+1 end
+                if e.Price<=remaining() then affordable=affordable+1 end
+            end
+            print("[SCAN]",q.kind,q.tier,"page",job.page,"raw",rawN,"min",rawMin or "-","max",q.max,"filtered",#matches,"affordable",affordable,"available",remaining())
+        end
+        marks[t]=#matches
+        stats[q.kind].matches=stats[q.kind].matches+#matches
+        showCoverage()
+        if not preview and os.clock()-lastSearchLog>=8 then
+            local usable=remaining()
+            local cheapest
+            for _,e in ipairs(matches) do cheapest=not cheapest and e.Price or math.min(cheapest,e.Price) end
+            if cheapest and cheapest>usable then
+                say("Не хватает P: доступно "..usable.." | лот от "..cheapest..(c.resale and " | продажа работает" or ""))
+            elseif #matches==0 then
+                say("Поиск: "..q.tier.." | подходящих пока нет | доступно "..usable.." P")
+            end
+            lastSearchLog=os.clock()
+        end
+        local successes,attempts,fruitGone=0,0,0
+        job.successes=job.successes or 0;job.attempts=job.attempts or 0
+        local rotate=false
+        for _,e in ipairs(matches) do
+            if not isActive() then return end
+            if not preview and q.kind=="Fruit" and os.clock()-job.received>math.max(5,baseGap*4) then
+                nextList[t]=math.max(nextList[t] or 0,os.clock()+baseGap)
+                if not job.refreshed then refreshPage[t]=job.page end
+                print("[STALE]",q.tier,job.page,"refresh",not job.refreshed);break
+            end
+            if not preview and attempts>=1 then rotate=true;break end
+            if not preview and c.batch>0 and (job.successes>=c.batch or job.attempts>=c.batch*3) then break end
+            if e.Price<=remaining() and (preview or not pet or not c.resale or not pendingMatch(e)) then
+                found=found+1
+                if preview then
+                    previewSeen[e.Id]=true
+                    print("[MATCH]",e.Name,e.Tier,e.Price,incomes[e.Id] and formatIncome(incomes[e.Id]) or "")
+                else
+                    if os.clock()<math.max(buyBackoff[q.kind],kindUntil[q.kind]) then rotate=true;break end
+                    local plannedPrice=resalePrice(e,q.kind)
+                    -- The old-inventory import cap must never block new market purchases.
+                    -- New purchases stay in the resale queue even when all listing slots are occupied.
+                    trackingPurchase=plannedPrice~=nil
+                    local beforeBag=plannedPrice and petInventory() or nil
+                    attempts=attempts+1;job.attempts=job.attempts+1
+                    activityText(2,"покупает",true)
+                    local result,reason,before,rawBefore=ask(q.kind,"buy",e.Id,"Points",e.Price)
+                    if isActive() then activityText(2,"готов",true) end
+                    if not (result and reason=="Bought" and result.ok~=false and plannedPrice) then trackingPurchase=false end
+                    if result and (reason=="Bought" or reason=="Inbox") and result.ok~=false then
+                        bought[e.Id]=true
+                        local live=balance()
+                        if live and rawBefore and live~=rawBefore then pendingCeiling=nil;pendingObserved=nil
+                        else pendingCeiling=math.max(0,before-e.Price);pendingObserved=live end
+                        spent=spent+e.Price;count=count+1;successes=successes+1;job.successes=job.successes+1;stats[q.kind].buys=stats[q.kind].buys+1
+                        sessionStats.spent=spent
+                        if q.kind=="Pet" then sessionStats.petBuys=sessionStats.petBuys+1
+                        elseif q.kind=="Egg" then sessionStats.eggBuys=sessionStats.eggBuys+1
+                        else sessionStats.fruitBuys=sessionStats.fruitBuys+1 end
+                        refreshStats()
+                        refreshBalance()
+                        if not alive then return end
+                        record("Куплено "..e.Name.." ["..t.."] "..e.Price.." P"..(incomes[e.Id] and (" | "..formatIncome(incomes[e.Id])) or ""))
+                        say("Куплено: "..count.." | Потрачено: "..spent.." P")
+                        if pet and c.resale then
+                            petCycles=petCycles+1
+                            print("[CYCLE] Bought",petCycles,e.Name,e.Price)
+                        end
+                        if plannedPrice and reason=="Bought" and isActive() then
+                            trackBought(e,beforeBag,plannedPrice)
+                            trackingPurchase=false
+                        elseif plannedPrice and reason=="Inbox" then
+                            record("Питомец в Inbox: требуется получение перед продажей")
+                        end
+                        -- The sale worker observes the cycle count and services the queue independently.
+                        if quotaReached() then if not c.resale then stop("Лимит: "..count.." покупок / "..spent.." P") end;return end
+                    elseif reason=="Later" or reason=="Busy" or reason=="LocalBusy" then
+                        buyBackoff[q.kind]=reason=="LocalBusy" and os.clock()+baseGap or kindUntil[q.kind]
+                        if reason=="LocalBusy" then
+                            say("Ожидаем предыдущий запрос")
+                        else
+                            say("Пауза "..q.kind..": "..reason.."; поиск продолжится")
+                        end
+                        rotate=true;break
+                    elseif reason=="BuyCooldown" then rotate=true;break
+                    elseif reason=="Gone" or reason=="PriceUp" or reason=="Refunded" then
+                        skipUntil[e.Id]=os.clock()+(reason=="Gone" and (q.kind=="Fruit" and 120 or 60) or 5)
+                        record(e.Name..": пропуск "..reason)
+                        if q.kind=="Fruit" and (reason=="Gone" or reason=="PriceUp") then
+                            fruitGone=fruitGone+1
+                            job.fruitGone=(job.fruitGone or 0)+1
+                            if job.fruitGone>=2 then
+                                nextList[t]=math.max(nextList[t] or 0,os.clock()+baseGap)
+                                if not job.refreshed then refreshPage[t]=job.page end
+                                print("[STALE]",q.tier,"refresh page",job.page,"after",job.fruitGone,"misses",not job.refreshed)
+                                break
+                            end
+                        end
+                    elseif reason=="BalanceChanged" or reason=="NoPoints" then
+                        skipUntil[e.Id]=os.clock()+5
+                    elseif reason=="Stopped" then return
+                    else
+                        -- Unknown transaction outcome: never retry this listing automatically.
+                        skipUntil[e.Id]=math.huge
+                        record("Покупка не подтверждена: "..tostring(reason))
+                        say("Неизвестный ответ; этот лот пропущен, поиск продолжается")
+                    end
+                end
+            end
+        end
+        if rotate and isActive() then
+            seq=seq+1;job.seq=seq;job.readyAt=math.max(os.clock(),nextGlobal,buyBackoff[q.kind],kindUntil[q.kind])
+            if not mail[t] or mail[t].received<=job.received then mail[t]=job end
+        end
+        showCoverage()
+    end
+    -- Independent resale worker; transaction requests still share a fair FIFO gate.
+    if c.resale and not preview then
+        activeSaleWorkers=activeSaleWorkers+1
+        task.spawn(function()
+            local okLoop,errLoop=pcall(function()
+            while isActive() do
+                local audit=auditDue()
+                local preferred,queued=nil,false
+                for _,r in ipairs(resaleRecords) do
+                    if r.state=="returning" or (r.state=="queued" and (not r.old or c.oldResale)) then
+                        queued=true
+                        if r.state=="queued" and not r.old and not preferred then preferred=r.handle end
+                    end
+                end
+                local importOld=c.oldResale and not trackingPurchase and #pendingTracking==0 and oldStockCount()<c.resaleStock
+                if os.clock()>=nextResale and os.clock()>=kindUntil.Sale and (statsRefreshRequested or audit or (not saleSlotsFull and (preferred or queued or importOld))) then
+                    preferredHandle=nil
+                    activityText(3,audit and "проверяет" or "выставляет",true)
+                    -- Audit due after three buys cannot be starved by a continuous new-pet queue.
+                    local target=preferred
+                    if audit then target=nil end
+                    local ok,err=pcall(resaleService,target,audit,preferred~=nil)
+                    if not ok then
+                        print("[RESALE ERROR]",err);nextResale=os.clock()+5
+                        if isActive() then record("Продажа: "..tostring(err)) end
+                    end
+                    -- A new purchase may have arrived while the remote call was yielding.
+                    if preferredHandle and isActive() then nextResale=0 end
+                end
+                if isActive() then activityText(3,saleSlotsFull and "мест нет" or queued and "очередь" or "готова",true) end
+                task.wait(0.05)
+            end
+            end)
+            activeSaleWorkers=math.max(0,activeSaleWorkers-1)
+            if not okLoop then print("[RESALE WORKER ERROR]",errLoop) end
+            if alive and not running then updateState() end
+        end)
+    end
+    activityText(1,#c.active>0 and "работает" or "выкл",#c.active>0)
+    activityText(2,preview and "выкл" or "готов",not preview)
+    local lastPrune,lastBalanceLog=0,-100
+    local function jobPriority(v)
+        if preview then return 0 end
+        if os.clock()-v.received>=math.max(4,gap*3) then return 2 end
+        local usable=remaining()
+        for _,e in ipairs(v.r.entries) do
+            if type(e)=="table" and type(e.Id)=="string" and not bought[e.Id] and (not skipUntil[e.Id] or skipUntil[e.Id]<=os.clock()) and e.Mine==false and e.Currency=="Points" and e.Tier==v.q.tier
+                and type(e.Price)=="number" and e.Price>0 and e.Price<=math.min(v.q.max,usable)
+                and (v.q.kind~="Pet" or (tonumber(e.Giant) or 0)>=c.giant) then
+                return 1
+            end
+        end
+        return 0
+    end
+    while isActive() do
+        if statsRefreshRequested and not c.resale and not preview then
+            statsRefreshRequested=false
+            local mine=ask("Sale","mine",true)
+            if mine and mine.ok and type(mine.listings)=="table" then
+                sessionStats.marketCount=#mine.listings;sessionStats.marketAt=os.clock();refreshStats()
+            end
+        end
+        if quotaReached() and not c.resale then stop("Лимит: "..count.." покупок / "..spent.." P");return end
+        if os.clock()-lastPrune>10 then
+            lastPrune=os.clock()
+            for id,t in pairs(skipUntil) do if t<=lastPrune then skipUntil[id]=nil end end
+        end
+        local job,allDone=nil,true
+        local bestPriority=-1
+        for _,q in ipairs(c.active) do
+            local t=q.key
+            if not done[t] then allDone=false end
+            local v=mail[t]
+            if v then
+                allDone=false
+                if math.max(v.readyAt or 0,kindUntil[q.kind])<=os.clock() then
+                    local priority=jobPriority(v)
+                    if not job or priority>bestPriority or (priority==bestPriority and ((preview or priority~=1) and v.seq<job.seq or not preview and priority==1 and v.received>job.received)) then
+                        job=v;bestPriority=priority
+                    end
+                end
+            end
+        end
+        if job then
+            if not preview and job.q.kind=="Fruit" then processingFruit[job.q.key]=true end
+            mail[job.q.key]=nil
+            if not preview and mode~="buy" then mode="buy";updateState();activityText(1,"работает",true);activityText(2,"готов",true) end
+            process(job)
+            processingFruit[job.q.key]=nil
+        elseif allDone and (preview or not c.resale) then
+            if preview then
+                print("[SUMMARY]","raw",rawCount,"filtered",matchCount,"affordable",found,"available",remaining())
+                stop("Лотов: "..rawCount.." | подходит: "..matchCount.." | доступно: "..found)
+
+            else stop("Все сканеры завершились; проверь журнал") end
+            return
+        elseif not preview and remaining()<1 then
+            if mode~="waiting" or os.clock()-lastBalanceLog>=10 then
+                mode="waiting";updateState();lastBalanceLog=os.clock()
+                activityText(1,"пауза",false);activityText(2,"ждёт P",false)
+                local msg=quotaReached() and "Лимит покупок; перепродажа продолжается (0 = без лимита)"
+                    or "Пауза покупок: P "..tostring(balance()).." / резерв "..c.reserve..(c.resale and " | продажа работает" or "")
+                say(msg);print("[BALANCE]",msg,"available",remaining(),"stock",stockCount())
+            end
+            task.wait(0.2)
+        else
+            if not preview and mode~="buy" then
+                mode="buy";updateState();activityText(1,"работает",true);activityText(2,"готов",true);say("Баланс доступен: "..remaining().." P | поиск возобновлён")
+            end
+            task.wait(0.02)
+        end
+    end
+end
+local function launch(preview)
+    if incomeOverlay.Visible then say("Сначала примени настройки");return end
+    if busy or activeSaleWorkers>0 or env.DanzlerMarketPending then say("Предыдущий запрос ещё работает. Если не проходит — перезайди в игру.");return end
+    local c=config()
+    if not c then say("Проверь цены, порог защиты (>0), паузу 0.8–60 и число мест 1–10.");return end
+    if not preview then
+        sessionStartBalance=balance()
+        sessionStats.started=os.clock();sessionStats.petBuys=0;sessionStats.eggBuys=0;sessionStats.fruitBuys=0;sessionStats.spent=0;sessionStats.listed=0
+        sessionStats.marketCount=nil;sessionStats.marketAt=nil;sessionStats.listMs=0;sessionStats.buyMs=0
+        statsRefreshRequested=statsOverlay.Visible
+        refreshBalance();refreshStats()
+    end
+    save();runGeneration=runGeneration+1;busy=true;running=true;mode=preview and "preview" or "buy"
+    updateState()
+    task.spawn(function()
+        local ok,err=pcall(run,c,preview)
+        if not ok then stop("Ошибка: "..tostring(err)) end
+        running=false;busy=false;mode="idle"
+        updateState()
+    end)
+end
+on(check.Activated,function()
+    if running then stop("Остановлено") else launch(true) end
+end)
+on(start.Activated,function()
+    if running then stop("Остановлено") else launch(false) end
+end)
+updateState()
+say("Готово. Запусти поиск или нажми «Проверить».")
