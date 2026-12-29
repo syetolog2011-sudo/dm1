@@ -1,4 +1,4 @@
--- Danzler Market v11.0 / configurable AFK, training helper, free multiplier guard and live statistics.
+-- Danzler Market v11.2 / smart resale, translucent interface, configurable AFK, training helper, free multiplier guard and live statistics.
 local env=type(getgenv)=="function" and getgenv() or _G
 if type(env.DanzlerMarketStop)=="function" then pcall(env.DanzlerMarketStop) end
 local player=game.Players.LocalPlayer
@@ -40,16 +40,17 @@ local function new(class,parent,props)
 end
 local uiTheme={
     espEnabled=false,
-    base=Color3.fromRGB(16,19,28),surface=Color3.fromRGB(23,28,40),
-    card=Color3.fromRGB(31,37,51),field=Color3.fromRGB(18,23,34),
-    line=Color3.fromRGB(65,74,96),text=Color3.fromRGB(233,238,248),
-    muted=Color3.fromRGB(157,171,195),accent=Color3.fromRGB(119,96,221),
-    accentSoft=Color3.fromRGB(65,55,111),green=Color3.fromRGB(47,183,143),
+    smartEnabled=saved.smartEnabled~="0",smartDemand={},smartEvaluated=0,smartSkipped=0,smartForecast=0,
+    base=Color3.fromRGB(13,23,28),surface=Color3.fromRGB(20,33,39),
+    card=Color3.fromRGB(30,46,53),field=Color3.fromRGB(15,28,33),
+    line=Color3.fromRGB(61,96,103),text=Color3.fromRGB(231,244,245),
+    muted=Color3.fromRGB(157,185,190),accent=Color3.fromRGB(35,133,137),
+    accentSoft=Color3.fromRGB(39,91,96),green=Color3.fromRGB(34,142,115),
     red=Color3.fromRGB(206,74,99)
 }
 local function glass(o,alpha,stroke)
-    -- Matte, opaque surfaces: no white gradient bleed across catalog cards.
-    o.BackgroundTransparency=0
+    -- Tinted glass on containers; opaque text fields and catalog controls.
+    o.BackgroundTransparency=o:IsA("Frame") and math.min(0.26,(alpha or 0.06)*2) or 0
     if stroke then new("UIStroke",o,{Color=uiTheme.line,Transparency=0.22,Thickness=1,ApplyStrokeMode=Enum.ApplyStrokeMode.Border}) end
 end
 local guiParent=pg
@@ -76,7 +77,7 @@ local function box(key,d,x,y,w)
     new("UICorner",b,{CornerRadius=UDim.new(0,7)});glass(b,0.06,true)
     boxes[key]=b;return b
 end
-local title=label("Danzler Market  /  11.0",20,12,265,28)
+local title=label("Danzler Market  /  11.2",20,12,265,28)
 title.Font=Enum.Font.GothamBold
 title.TextSize=17
 title.Active=true
@@ -135,7 +136,8 @@ field(settingsPage,"limit","Лимит (0 = все)","0",12,91)
 field(settingsPage,"pages","Страниц (0 = все)","0",246,91)
 field(settingsPage,"delay","Пауза запросов","0.8",12,133)
 field(settingsPage,"batch","Покупок за ответ","0",246,133)
-pageLabel(settingsPage,"0 = без лимита. AFK и ESP можно включать отдельно.",12,211,456,27)
+field(settingsPage,"goalP","Цель баланса P","15000",12,211)
+pageLabel(settingsPage,"0 = без цели",246,211,222,26).TextSize=12
 field(settingsPage,"afkMinutes","AFK, минут 1–10",tostring(afkMinutes),12,244)
 boxes.afkMinutes.Text=tostring(afkMinutes)
 
@@ -155,8 +157,9 @@ field(resalePage,"resaleStock","Старых макс.","30",12,154)
 field(resalePage,"resaleSlots","Мест (до 10)","10",246,154)
 pageLabel(resalePage,"Не продавать при доходе от",12,229,212,26)
 pageBox(resalePage,"protectAmount","1",226,229,83)
-pageLabel(resalePage,"Доход неизвестен — питомец остаётся в инвентаре.",12,261,456,25)
-pageLabel(resalePage,"Waiting проверяется каждые 3 покупки или при простое.",12,287,456,19).TextSize=12
+field(resalePage,"smartMargin","Мин. прибыль P","5",246,260)
+uiTheme.smartInfo=pageLabel(resalePage,"Умная цена: ориентир по похожим лотам.",12,287,456,18)
+uiTheme.smartInfo.TextSize=11;uiTheme.smartInfo.TextColor3=uiTheme.muted
 local resaleStatus=pageLabel(resalePage,"Очередь: 0",12,307,456,37)
 resaleStatus.TextColor3=Color3.fromRGB(112,235,198)
 local units={"K","M","B","T","Qa","Qi","Sx","Sp","Oc","No","Dc","Ud","Dd","Td"}
@@ -201,7 +204,10 @@ function uiTheme.setMenuCollapsed(value)
 end
 on(uiTheme.collapseButton.Activated,function() uiTheme.setMenuCollapsed(true) end)
 on(uiTheme.openButton.Activated,function() uiTheme.setMenuCollapsed(false) end)
-local afkButton=incomeButton(panel,"",340,42,140,23)
+local afkButton=incomeButton(panel,"AFK",340,42,79,23)
+uiTheme.afkTimer=label("ВЫКЛ",421,42,59,23)
+uiTheme.afkTimer.Font=Enum.Font.GothamBold;uiTheme.afkTimer.TextSize=12
+uiTheme.afkTimer.TextXAlignment=Enum.TextXAlignment.Right
 local fastPreset=incomeButton(settingsPage,"Быстрый режим: 2 страницы / 0.8 с",12,177,456,32)
 local farmToggle=incomeButton(settingsPage,"Автофарм: ВЫКЛ",12,281,456,29)
 uiTheme.espToggle=incomeButton(settingsPage,"ESP игроков: ВЫКЛ",246,244,222,26)
@@ -252,6 +258,7 @@ local resaleToggle=incomeButton(resalePage,"",12,38,224,28)
 local oldResaleToggle=incomeButton(resalePage,"",246,38,222,28)
 local protectToggle=incomeButton(resalePage,"",12,194,456,28)
 local protectUnitButton=incomeButton(resalePage,protectUnit.."/с · сменить",320,229,148,26)
+uiTheme.smartToggle=incomeButton(resalePage,"Умная цена",12,260,224,26)
 -- Catalog cards: complete category keys supplied by the player.
 local extraKinds={"Egg","Fruit"}
 local extraNames={
@@ -408,7 +415,12 @@ local function renderExtra()
     protectUnitButton.Text=protectUnit.."/с · сменить"
     oldResaleToggle.BackgroundColor3=oldResaleEnabled and Color3.fromRGB(190,112,55) or uiTheme.card
     uiTheme.setSwitch(resaleToggle,resaleEnabled);uiTheme.setSwitch(oldResaleToggle,oldResaleEnabled);uiTheme.setSwitch(protectToggle,protectEnabled)
+    uiTheme.setSwitch(uiTheme.smartToggle,uiTheme.smartEnabled)
     extraOverlay.Visible=currentPage=="Egg" or currentPage=="Fruit"
+    if uiTheme.findPage then
+        uiTheme.findPage.Visible=currentPage=="Find"
+        uiTheme.findTab.BackgroundColor3=currentPage=="Find" and uiTheme.accentSoft or uiTheme.card
+    end
 end
 -- Reuse icons already present in the local game's UI. No asset download.
 local function captureIcons()
@@ -553,6 +565,17 @@ local function refreshBalance()
     profitText.Text="Заработок: "..(delta>0 and "+" or "")..tostring(delta).." P"
     profitText.TextColor3=delta<0 and Color3.fromRGB(255,132,150) or delta>0 and Color3.fromRGB(113,245,190) or Color3.fromRGB(203,223,246)
 end
+function uiTheme.goalText(b,delta,elapsed)
+    local goal=tonumber(boxes.goalP.Text) or 0
+    if goal~=goal or goal>=math.huge or goal<=0 then goal=0 end
+    local rate=elapsed>=60 and math.floor(delta*3600/elapsed) or nil
+    local text="Темп баланса: "..(rate and tostring(rate).." P/ч" or "замер от 1 мин")
+    if b and goal>0 then
+        text=text.."\nЦель: "..b.." / "..math.floor(goal).." P ("..math.min(100,math.floor(b/goal*100)).."%)"
+        if b>=goal then text=text.." · достигнута" elseif rate and rate>0 then text=text.." · ~"..math.ceil((goal-b)*60/rate).." мин" end
+    end
+    return text
+end
 local function statsText()
     local b=balance()
     local delta=b and sessionStartBalance and b-sessionStartBalance or 0
@@ -566,6 +589,9 @@ local function statsText()
     return table.concat({
         "Заработок: "..(delta>0 and "+" or "")..delta.." P",
         "Баланс: "..tostring(b or "—").." P",
+        uiTheme.goalText(b,delta,elapsed),
+        "Умная цена: "..uiTheme.smartEvaluated.." оценок · "..uiTheme.smartSkipped.." пропусков",
+        "Плановая маржа покупок: +"..uiTheme.smartForecast.." P (не получено)",
         "Куплено питомцев: "..sessionStats.petBuys,
         "Яиц: "..sessionStats.eggBuys.."   Фруктов: "..sessionStats.fruitBuys,
         "Потрачено: "..sessionStats.spent.." P",
@@ -610,6 +636,7 @@ local function save()
     s.marketV7="1"
     s.fastV91="1"
     s.resaleEnabled=resaleEnabled and "1" or "0"
+    s.smartEnabled=uiTheme.smartEnabled and "1" or "0"
     s.afkEnabled=afkEnabled and "1" or "0"
     s.oldResaleEnabled=oldResaleEnabled and "1" or "0"
     s.protectEnabled=protectEnabled and "1" or "0"
@@ -656,6 +683,10 @@ on(resaleTab.Activated,function() currentPage="Resale";currentExtra=nil;renderEx
 on(resaleToggle.Activated,function()
     if not incomeEditable() then return end
     resaleEnabled=not resaleEnabled;renderExtra();save()
+end)
+on(uiTheme.smartToggle.Activated,function()
+    if not incomeEditable() then return end
+    uiTheme.smartEnabled=not uiTheme.smartEnabled;renderExtra();save()
 end)
 on(oldResaleToggle.Activated,function()
     if not incomeEditable() then return end
@@ -765,7 +796,7 @@ on(incomeOff.Activated,function()
 end)
 render();save()
 local function say(s)
-    print("[DM11.0]",s)
+    print("[DM11.1]",s)
     if alive and gui.Parent then status.Text=s end
 end
 local savePending=false
@@ -922,47 +953,53 @@ do
         if action and (i.UserInputType==Enum.UserInputType.MouseButton1 or i==touch) then action=nil;touch=nil end
     end)
 end
-local lastActivity=os.clock()
 local afkInterval=afkMinutes*60
+local nextAfkAt=os.clock()+afkInterval
 local function renderAfk()
-    local left=math.max(0,math.ceil(afkInterval-(os.clock()-lastActivity)))
-    afkButton.Text=afkEnabled and ("AFK  "..string.format("%02d:%02d",math.floor(left/60),left%60)) or "AFK: ВЫКЛ"
+    local left=math.max(0,math.ceil(nextAfkAt-os.clock()))
+    afkButton.Text="AFK"
     uiTheme.setSwitch(afkButton,afkEnabled)
+    uiTheme.afkTimer.Text=afkEnabled and string.format("%02d:%02d",math.floor(left/60),left%60) or "ВЫКЛ"
+    uiTheme.afkTimer.TextColor3=afkEnabled and uiTheme.green or uiTheme.muted
 end
 renderAfk()
 on(afkButton.Activated,function()
-    afkEnabled=not afkEnabled;lastActivity=os.clock();renderAfk();save()
-    print("[AFK]",afkEnabled and ("ON — jump after "..afkMinutes.." minutes idle") or "OFF")
+    afkEnabled=not afkEnabled;nextAfkAt=os.clock()+afkInterval;renderAfk();save()
+    print("[AFK]",afkEnabled and ("ON — periodic jump every "..afkMinutes.." minutes") or "OFF")
 end)
 on(boxes.afkMinutes.FocusLost,function()
     local n=tonumber(boxes.afkMinutes.Text)
     if n and n==n and n%1==0 and n>=1 and n<=10 then
-        afkMinutes=n;afkInterval=n*60;lastActivity=os.clock()
+        afkMinutes=n;afkInterval=n*60;nextAfkAt=os.clock()+afkInterval
     end
     boxes.afkMinutes.Text=tostring(afkMinutes);renderAfk();save()
 end)
-on(inputService.InputBegan,function() lastActivity=os.clock();if afkEnabled then renderAfk() end end)
--- A single jump keeps the original position; no mouse movement or teleport.
+-- Independent periodic timer; manual movement and synthetic clicks never reset it.
 task.spawn(function()
     while alive do
-        task.wait(5)
-        if alive and afkEnabled then renderAfk() end
-        if alive and afkEnabled and os.clock()-lastActivity>=afkInterval then
-            local ok,didJump=pcall(function()
-                local char=player.Character
-                local h=char and char:FindFirstChildOfClass("Humanoid")
-                if not h or h.Health<=0 or h.Sit or h.MoveDirection.Magnitude>0.05 then return false end
-                if h.FloorMaterial==Enum.Material.Air then return false end
-                h.Jump=true
-                return true
-            end)
-            if ok and didJump then
-                lastActivity=os.clock();renderAfk();sessionStats.jumps=sessionStats.jumps+1
-                print("[AFK] Jump")
-            elseif not ok then
-                lastActivity=os.clock()
-                print("[AFK] Movement unavailable:",didJump)
+        task.wait(1)
+        if alive and afkEnabled then
+            if os.clock()>=nextAfkAt then
+                local ok,didJump=pcall(function()
+                    local char=player.Character
+                    local h=char and char:FindFirstChildOfClass("Humanoid")
+                    if not h or h.Health<=0 then return false end
+                    h.Jump=true
+                    if not h.Sit and h.FloorMaterial~=Enum.Material.Air then
+                        pcall(function() h:ChangeState(Enum.HumanoidStateType.Jumping) end)
+                    end
+                    return true
+                end)
+                if ok and didJump then
+                    nextAfkAt=os.clock()+afkInterval
+                    sessionStats.jumps=sessionStats.jumps+1
+                    print("[AFK] Periodic jump requested")
+                else
+                    nextAfkAt=os.clock()+2
+                    if not ok then print("[AFK] Movement unavailable:",didJump) end
+                end
             end
+            renderAfk()
         end
     end
 end)
@@ -1546,6 +1583,38 @@ local function samePet(a,b)
     return type(a)=="table" and type(b)=="table" and a.Name==b.Name and a.Tier==b.Tier
         and (a.Mutation or "Normal")== (b.Mutation or "Normal") and (tonumber(a.Giant) or 0)==(tonumber(b.Giant) or 0)
 end
+-- Price estimates are based only on the returned market page and confirmed personal sales.
+function uiTheme.petKey(e)
+    return table.concat({tostring(e.Name),tostring(e.Tier),tostring(e.Mutation or "Normal"),tostring(tonumber(e.Giant) or 0)},"|")
+end
+function uiTheme.observeSales(mine)
+    local counts={}
+    for _,h in ipairs(type(mine.history)=="table" and mine.history or {}) do
+        if type(h)=="table" and h.What=="Sold" and h.Kind=="Pet" and h.Currency=="Points" and type(h.Name)=="string" then
+            local k=uiTheme.petKey(h)
+            counts[k]=(counts[k] or 0)+1
+        end
+    end
+    uiTheme.smartDemand=counts
+end
+function uiTheme.estimate(e,entries,ceiling,margin,demand)
+    if not ceiling or ceiling-e.Price<margin then return nil,0,0 end
+    local comps,seen={},{}
+    for _,v in ipairs(entries) do
+        if type(v)=="table" and type(v.Id)=="string" and v.Id~=e.Id and not seen[v.Id] and v.Mine==false and v.Currency=="Points" and samePet(e,v) and type(v.Price)=="number" and v.Price==v.Price and v.Price>0 and v.Price<math.huge then
+            comps[#comps+1]=v.Price;seen[v.Id]=true
+        end
+    end
+    table.sort(comps)
+    local price=ceiling
+    -- Two comparable listings required before lowering the configured asking price.
+    if #comps>=2 then price=math.min(ceiling,math.floor(comps[1])-1) end
+    if price-e.Price<margin then return nil,0,#comps end
+    local n=math.min(5,demand[uiTheme.petKey(e)] or 0)
+    local profit=price-e.Price
+    local score=profit*(1+0.12*n)/(1+0.08*math.min(10,#comps))
+    return price,score,#comps
+end
 local function protectionReason(item,threshold)
     if not threshold then return nil end
     local income=item and item.Income
@@ -1581,7 +1650,9 @@ local function renderResale()
 end
 renderResale()
 local function config()
-    local c={active={},resale=resaleEnabled,oldResale=oldResaleEnabled}
+    local c={active={},resale=resaleEnabled,oldResale=oldResaleEnabled,smart=resaleEnabled and uiTheme.smartEnabled}
+    c.smartMargin=int(boxes.smartMargin.Text)
+    if c.smart and (not c.smartMargin or c.smartMargin<1) then return nil end
     if c.resale and protectEnabled then
         local n=tonumber((boxes.protectAmount.Text:gsub(",",".")))
         if not n or n~=n or n<=0 or n*unitValues[protectUnit]>=math.huge then return nil end
@@ -1889,6 +1960,7 @@ local function run(c,preview)
         local now=type(mine.now)=="number" and mine.now or os.time()
         saleSlotsFull=#mine.listings>=math.min(10,c.resaleSlots)
         sessionStats.marketCount=#mine.listings;sessionStats.marketAt=os.clock();statsRefreshRequested=false;refreshStats()
+        if c.smart then uiTheme.observeSales(mine) end
         local byId={}
         for _,l in ipairs(mine.listings) do if type(l.Id)=="string" then byId[l.Id]=l end end
         local bag=petInventory()
@@ -2097,6 +2169,7 @@ local function run(c,preview)
         local pet=q.kind=="Pet"
         local useIncome=pet and calcIncome
         local matches,seen,incomes={},{},{}
+        local planned,scores={},{}
         for _,e in ipairs(r.entries) do
             if type(e)=="table" and type(e.Id)=="string" and not bought[e.Id] and not seen[e.Id]
                 and (not preview or not previewSeen[e.Id])
@@ -2117,12 +2190,23 @@ local function run(c,preview)
                     end
                 end
                 if not useIncome or (value and value>=c.minIncome) then
-                    incomes[e.Id]=value
-                    matches[#matches+1]=e
+                    local eligible=true
+                    if c.smart and pet then
+                        local ceiling=resalePrice(e,q.kind)
+                        local price,score,comparables=uiTheme.estimate(e,r.entries,ceiling,c.smartMargin,uiTheme.smartDemand)
+                        uiTheme.smartEvaluated=uiTheme.smartEvaluated+1
+                        if not price then
+                            eligible=false;uiTheme.smartSkipped=uiTheme.smartSkipped+1
+                        else
+                            planned[e.Id]=price;scores[e.Id]=score
+                        end
+                    end
+                    if eligible then incomes[e.Id]=value;matches[#matches+1]=e end
                 end
             end
         end
         table.sort(matches,function(a,b)
+            if pet and c.smart and scores[a.Id]~=scores[b.Id] then return (scores[a.Id] or 0)>(scores[b.Id] or 0) end
             if pet and c.incomePriority and incomes[a.Id]~=incomes[b.Id] then return (incomes[a.Id] or 0)>(incomes[b.Id] or 0) end
             if a.Price==b.Price then return (tonumber(a.EndsAt) or 0)>(tonumber(b.EndsAt) or 0) end
             return a.Price<b.Price
@@ -2168,7 +2252,7 @@ local function run(c,preview)
                     print("[MATCH]",e.Name,e.Tier,e.Price,incomes[e.Id] and formatIncome(incomes[e.Id]) or "")
                 else
                     if os.clock()<math.max(buyBackoff[q.kind],kindUntil[q.kind]) then rotate=true;break end
-                    local plannedPrice=resalePrice(e,q.kind)
+                    local plannedPrice=c.smart and pet and planned[e.Id] or resalePrice(e,q.kind)
                     -- The old-inventory import cap must never block new market purchases.
                     -- New purchases stay in the resale queue even when all listing slots are occupied.
                     trackingPurchase=plannedPrice~=nil
@@ -2191,6 +2275,11 @@ local function run(c,preview)
                         refreshStats()
                         refreshBalance()
                         if not alive then return end
+                        if c.smart and pet and plannedPrice then
+                            uiTheme.smartForecast=uiTheme.smartForecast+plannedPrice-e.Price
+                            uiTheme.smartInfo.Text=e.Name..": "..e.Price.." → "..plannedPrice.." P (план +"..(plannedPrice-e.Price).." P)"
+                            print("[SMART]",e.Name,"buy",e.Price,"target",plannedPrice,"projected",plannedPrice-e.Price)
+                        end
                         record("Куплено "..e.Name.." ["..t.."] "..e.Price.." P"..(incomes[e.Id] and (" | "..formatIncome(incomes[e.Id])) or ""))
                         say("Куплено: "..count.." | Потрачено: "..spent.." P")
                         if pet and c.resale then
@@ -2290,14 +2379,18 @@ local function run(c,preview)
         if preview then return 0 end
         if os.clock()-v.received>=math.max(4,gap*3) then return 2 end
         local usable=remaining()
+        local best=0
         for _,e in ipairs(v.r.entries) do
             if type(e)=="table" and type(e.Id)=="string" and not bought[e.Id] and (not skipUntil[e.Id] or skipUntil[e.Id]<=os.clock()) and e.Mine==false and e.Currency=="Points" and e.Tier==v.q.tier
                 and type(e.Price)=="number" and e.Price>0 and e.Price<=math.min(v.q.max,usable)
                 and (v.q.kind~="Pet" or (tonumber(e.Giant) or 0)>=c.giant) then
-                return 1
+                if c.smart and v.q.kind=="Pet" then
+                    local _,score=uiTheme.estimate(e,v.r.entries,resalePrice(e,"Pet"),c.smartMargin,uiTheme.smartDemand)
+                    if score>0 then best=math.max(best,1+0.8*score/(score+25)) end
+                else return 1 end
             end
         end
-        return 0
+        return best
     end
     while isActive() do
         if statsRefreshRequested and not c.resale and not preview then
@@ -2359,12 +2452,14 @@ local function run(c,preview)
     end
 end
 local function launch(preview)
+    if uiTheme.findBusy then say("Сначала останови поиск во вкладке Найти");return end
     if incomeOverlay.Visible then say("Сначала примени настройки");return end
     if busy or activeSaleWorkers>0 or env.DanzlerMarketPending then say("Предыдущий запрос ещё работает. Если не проходит — перезайди в игру.");return end
     local c=config()
     if not c then say("Проверь цены, порог защиты (>0), паузу 0.8–60 и число мест 1–10.");return end
     if not preview then
         sessionStartBalance=balance()
+        uiTheme.smartEvaluated=0;uiTheme.smartSkipped=0;uiTheme.smartForecast=0;uiTheme.smartDemand={}
         sessionStats.started=os.clock();sessionStats.petBuys=0;sessionStats.eggBuys=0;sessionStats.fruitBuys=0;sessionStats.spent=0;sessionStats.listed=0
         sessionStats.marketCount=nil;sessionStats.marketAt=nil;sessionStats.listMs=0;sessionStats.buyMs=0
         statsRefreshRequested=statsOverlay.Visible
@@ -2387,3 +2482,206 @@ on(start.Activated,function()
 end)
 updateState()
 say("Готово. Запусти поиск или нажми «Проверить».")
+
+-- Manual income finder: separate from automated trading, with explicit confirmation.
+function uiTheme.setupFinder()
+    local tabs={petTab,extraButtons.Egg,extraButtons.Fruit,resaleTab,settingsTab}
+    for i,b in ipairs(tabs) do
+        b.Position=UDim2.fromOffset(12+(i-1)*80,76)
+        b.Size=UDim2.fromOffset(76,31);b.TextSize=12
+    end
+    uiTheme.findTab=incomeButton(panel,"Найти",412,76,76,31)
+    uiTheme.findTab.TextSize=12
+    local page=bodyPage()
+    uiTheme.findPage=page
+    local heading=pageLabel(page,"Поиск питомцев",12,5,290,26)
+    heading.Font=Enum.Font.GothamBold;heading.TextSize=18
+    local go=incomeButton(page,"Найти",350,6,118,28)
+    go.BackgroundColor3=uiTheme.accent
+    local amountTitle=pageLabel(page,"Доход от",12,36,120,18)
+    local priceTitle=pageLabel(page,"Цена до P · 0 = любая",266,36,202,18)
+    amountTitle.TextColor3=uiTheme.muted;priceTitle.TextColor3=uiTheme.muted
+    local function field(text,x,w)
+        local b=new("TextBox",page,{Position=UDim2.fromOffset(x,57),Size=UDim2.fromOffset(w,29),Text=text,ClearTextOnFocus=false,BackgroundColor3=uiTheme.field,TextColor3=uiTheme.text,TextSize=14,Font=Enum.Font.Gotham,BorderSizePixel=0})
+        new("UICorner",b,{CornerRadius=UDim.new(0,7)});glass(b,0,true);return b
+    end
+    local amount=field("1",12,104)
+    local unit="Sx"
+    local unitButton=incomeButton(page,unit.." /с  ▾",122,57,132,29)
+    local maxPrice=field("0",266,202)
+    local unitMenu=new("ScrollingFrame",page,{Position=UDim2.fromOffset(122,88),Size=UDim2.fromOffset(132,210),CanvasSize=UDim2.fromOffset(0,28*#units),ScrollBarThickness=4,BackgroundColor3=uiTheme.field,BorderSizePixel=0,Visible=false,ZIndex=30})
+    new("UICorner",unitMenu,{CornerRadius=UDim.new(0,7)});glass(unitMenu,0,true)
+    for i,u in ipairs(units) do
+        local b=incomeButton(unitMenu,u.." /с",4,(i-1)*28+2,120,24,31)
+        b.TextSize=12
+        on(b.Activated,function() unit=u;unitButton.Text=u.." /с  ▾";unitMenu.Visible=false end)
+    end
+    on(unitButton.Activated,function() unitMenu.Visible=not unitMenu.Visible end)
+    local info=pageLabel(page,"Выбери доход и нажми «Найти».",12,89,456,32)
+    info.TextColor3=uiTheme.muted;info.TextSize=12
+    local results=new("ScrollingFrame",page,{Position=UDim2.fromOffset(9,124),Size=UDim2.fromOffset(462,216),CanvasSize=UDim2.fromOffset(0,0),ScrollBarThickness=5,BackgroundColor3=uiTheme.field,BorderSizePixel=0,ClipsDescendants=true})
+    new("UICorner",results,{CornerRadius=UDim.new(0,9)});glass(results,0,true)
+    local empty=pageLabel(results,"Здесь появятся подходящие предложения",12,15,431,28)
+    empty.TextColor3=uiTheme.muted;empty.TextSize=13
+    local rows,seen={},{}
+    local scanning,cancelled=false,false
+    local confirming=nil
+    local function status(s) if alive then info.Text=s end end
+    local function resetConfirm()
+        if confirming then
+            local old=confirming;confirming=nil
+            if old.button.Parent and not old.done then old.button.Text="Купить";old.button.BackgroundColor3=uiTheme.green end
+        end
+    end
+    local function locked()
+        return running or busy or activeSaleWorkers>0 or uiTheme.findBusy or env.DanzlerMarketPending or player:GetAttribute("MarketPending")
+    end
+    local function request(...)
+        local token={}
+        env.DanzlerMarketPending=token
+        local ok,r=pcall(function(...) return market:InvokeServer(...) end,...)
+        if env.DanzlerMarketPending==token then env.DanzlerMarketPending=nil end
+        if ok and type(r)=="table" then return r end
+        return nil
+    end
+    local function addRow(e,n,estimated)
+        local y=#rows*72+5
+        local row=new("Frame",results,{Position=UDim2.fromOffset(5,y),Size=UDim2.fromOffset(443,67),BackgroundColor3=uiTheme.card,BorderSizePixel=0})
+        new("UICorner",row,{CornerRadius=UDim.new(0,8)});glass(row,0,true)
+        local rarity=uiTheme.accent
+        for i,t in ipairs(tiers) do if e.Tier==t then rarity=Color3.fromRGB(table.unpack(rarityColors[i]));break end end
+        new("Frame",row,{Position=UDim2.fromOffset(0,7),Size=UDim2.fromOffset(3,53),BackgroundColor3=rarity,BorderSizePixel=0})
+        local name=pageLabel(row,tostring(e.Name),10,3,290,22);name.Font=Enum.Font.GothamBold;name.TextSize=14
+        local detail=pageLabel(row,tostring(e.Tier).." · "..tostring(e.Mutation or "Normal")..((tonumber(e.Giant) or 0)>0 and (" · +"..e.Giant.."%") or ""),10,24,294,18)
+        detail.TextColor3=uiTheme.muted;detail.TextSize=11;detail.TextWrapped=false;detail.TextTruncate=Enum.TextTruncate.AtEnd
+        local income=pageLabel(row,(estimated and "≈ " or "")..formatIncome(n),10,43,284,20)
+        income.TextColor3=Color3.fromRGB(103,232,184);income.Font=Enum.Font.GothamBold;income.TextSize=14
+        local price=pageLabel(row,tostring(e.Price).." P",312,5,120,21)
+        price.TextXAlignment=Enum.TextXAlignment.Center;price.Font=Enum.Font.GothamBold
+        local button=incomeButton(row,"Купить",312,29,121,30)
+        button.BackgroundColor3=uiTheme.green
+        local item={row=row,button=button,done=false}
+        rows[#rows+1]=item
+        empty.Visible=false;results.CanvasSize=UDim2.fromOffset(0,#rows*72+10)
+        on(button.Activated,function()
+            if item.done or not alive then return end
+            if locked() then status("Сначала останови поиск и автоторговлю.");return end
+            if not balance() or balance()<e.Price then status("Недостаточно P для покупки.");return end
+            if confirming~=item then
+                resetConfirm();confirming=item;button.Text="Подтвердить";button.BackgroundColor3=uiTheme.accent
+                status("Подтверди: "..e.Name.." за "..e.Price.." P.")
+                task.delay(8,function() if alive and confirming==item then resetConfirm();status("Подтверждение истекло.") end end)
+                return
+            end
+            resetConfirm()
+            uiTheme.findBusy=true;button.Text="..."
+            task.spawn(function()
+                local r=request("buy",e.Id,"Points",e.Price)
+                uiTheme.findBusy=false
+                if not alive then return end
+                local code=r and r.code or "Нет ответа"
+                if r and r.ok~=false and (code=="Bought" or code=="Inbox") then
+                    item.done=true;button.Text=code=="Inbox" and "В Inbox" or "Куплено";button.BackgroundColor3=uiTheme.field
+                    sessionStats.petBuys=sessionStats.petBuys+1;sessionStats.spent=sessionStats.spent+e.Price
+                    refreshStats();refreshBalance();status("Куплено: "..e.Name.." · "..e.Price.." P")
+                    record("Ручная покупка: "..e.Name.." "..e.Price.." P")
+                elseif code=="Gone" or code=="PriceUp" then
+                    item.done=true;button.Text="Недоступно";button.BackgroundColor3=uiTheme.field;status("Лот изменился или уже куплен.")
+                elseif not r then
+                    item.done=true;button.Text="Проверь";button.BackgroundColor3=uiTheme.field;status("Нет ответа. Проверь инвентарь перед повтором.")
+                else
+                    button.Text="Купить";status("Покупка не прошла: "..tostring(code))
+                end
+            end)
+        end)
+    end
+    on(go.Activated,function()
+        if scanning then cancelled=true;go.Text="Стоп...";return end
+        if locked() then status("Останови автоторговлю перед ручным поиском.");return end
+        local a=tonumber((amount.Text:gsub(",",".")))
+        local cap=tonumber((maxPrice.Text:gsub(",",".")))
+        if not a or a~=a or a<0 or a*unitValues[unit]>=math.huge or not cap or cap~=cap or cap<0 or cap>=math.huge then status("Введи корректный доход и цену.");return end
+        local minimum=a*unitValues[unit]
+        unitMenu.Visible=false;resetConfirm()
+        for _,r in ipairs(rows) do r.row:Destroy() end
+        rows={};seen={};results.CanvasSize=UDim2.fromOffset(0,0);results.CanvasPosition=Vector2.zero
+        empty.Visible=true;empty.Text="Поиск предложений…"
+        scanning=true;cancelled=false;uiTheme.findBusy=true;go.Text="Стоп"
+        go.BackgroundColor3=uiTheme.red
+        task.spawn(function()
+            local unknown,failed,checked=0,0,0
+            local ok,err=pcall(function()
+                for ti=#tiers,1,-1 do
+                    local tier=tiers[ti]
+                    local p,pages=1,1
+                    while alive and not cancelled and p<=pages do
+                        status(tier.." · стр. "..p.." / "..pages.." · найдено "..#rows)
+                        local r
+                        for attempt=1,3 do
+                            if cancelled or not alive then break end
+                            local waited=0
+                            while player:GetAttribute("MarketPending") and alive and not cancelled and waited<15 do task.wait(0.5);waited=waited+0.5 end
+                            if cancelled or not alive or player:GetAttribute("MarketPending") then break end
+                            r=request("list","Pet","Points",tier,p)
+                            if r and r.ok then break end
+                            if r and (r.code=="Later" or r.code=="Busy") then
+                                local pause=tonumber(r.retryAfter or r.wait) or 3
+                                if pause~=pause or pause<0 then pause=3 end
+                                status("Пауза сервера · найдено "..#rows)
+                                for _=1,math.ceil(math.max(3,pause)*2) do if cancelled or not alive then break end;task.wait(0.5) end
+                            else break end
+                        end
+                        if cancelled or not alive then break end
+                        if not r or not r.ok or type(r.entries)~="table" then failed=failed+1;break end
+                        local total=tonumber(r.pages)
+                        if total and total==total and total<math.huge then pages=math.max(1,math.floor(total)) end
+                        checked=checked+1
+                        for _,e in ipairs(r.entries) do
+                            if type(e)=="table" and type(e.Id)=="string" and not seen[e.Id] and e.Mine==false and e.Currency=="Points" and type(e.Price)=="number" and e.Price==e.Price and e.Price>0 and e.Price<math.huge then
+                                seen[e.Id]=true
+                                if cap==0 or e.Price<=cap then
+                                    local n=tonumber(e.Income);local estimated=false
+                                    if not n or n~=n or n<=0 or n>=math.huge then n=offlineIncome(e.Tier,e.Mutation,e.Giant,e.Name);estimated=true end
+                                    if not n then unknown=unknown+1 elseif n>=minimum then addRow(e,n,estimated) end
+                                end
+                            end
+                        end
+                        p=p+1
+                        task.wait(1.1)
+                    end
+                    if cancelled or not alive then break end
+                end
+            end)
+            scanning=false;uiTheme.findBusy=false
+            if not alive then return end
+            go.Text="Найти";go.BackgroundColor3=uiTheme.accent
+            if #rows==0 then empty.Text="Подходящих предложений не найдено" end
+            status((not ok and "Ошибка поиска" or cancelled and "Остановлено" or "Готово").." · найдено "..#rows.." · страниц "..checked..(unknown>0 and (" · без дохода "..unknown) or "")..(failed>0 and (" · пропуск "..failed) or ""))
+            if not ok then warn("[FIND]",err) end
+        end)
+    end)
+    on(uiTheme.findTab.Activated,function()
+        currentPage="Find";currentExtra=nil;renderExtra()
+    end)
+    renderExtra()
+end
+
+uiTheme.setupFinder()
+
+-- Final visual polish: keep catalog imagery and inputs opaque and readable.
+function uiTheme.finishAppearance()
+    panel.BackgroundTransparency=0.22
+    header.BackgroundTransparency=0.26
+    statsOverlay.BackgroundTransparency=0.20
+    for _,p in ipairs({petPage,resalePage,settingsPage,uiTheme.findPage}) do
+        p.BackgroundTransparency=0.32
+    end
+    for _,b in ipairs({petTab,extraButtons.Egg,extraButtons.Fruit,resaleTab,settingsTab,uiTheme.findTab}) do
+        b.BackgroundTransparency=0.10;b.TextSize=13
+    end
+    title.TextSize=17;title.Text="Danzler Market 11.2"
+    status.TextColor3=Color3.fromRGB(153,232,221)
+    start.TextSize=14;check.TextSize=13;statsButton.TextSize=13
+    profitText.TextSize=13
+end
+uiTheme.finishAppearance()
