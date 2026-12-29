@@ -1,4 +1,4 @@
--- Danzler Market v11.3 / fruit mutation finder, smart resale, translucent interface, configurable AFK, training helper, free multiplier guard and live statistics.
+-- Danzler Market v11.5 / independent mutation groups, fruit selection, smart resale, translucent interface, configurable AFK, training helper, free multiplier guard and live statistics.
 local env=type(getgenv)=="function" and getgenv() or _G
 if type(env.DanzlerMarketStop)=="function" then pcall(env.DanzlerMarketStop) end
 local player=game.Players.LocalPlayer
@@ -77,7 +77,7 @@ local function box(key,d,x,y,w)
     new("UICorner",b,{CornerRadius=UDim.new(0,7)});glass(b,0.06,true)
     boxes[key]=b;return b
 end
-local title=label("Danzler Market  /  11.3",20,12,265,28)
+local title=label("Danzler Market  /  11.5",20,12,265,28)
 title.Font=Enum.Font.GothamBold
 title.TextSize=17
 title.Active=true
@@ -2483,7 +2483,7 @@ end)
 updateState()
 say("Готово. Запусти поиск или нажми «Проверить».")
 
--- Manual finder: exact mutation names, all selected mutations required.
+-- Manual finder: exact mutation names, any selected mutation is enough.
 function uiTheme.mutationSet(value)
     local set={}
     if type(value)=="string" then
@@ -2501,11 +2501,16 @@ function uiTheme.mutationSet(value)
     end
     return set
 end
-function uiTheme.fruitMatches(e,required,minGiant)
-    local set=uiTheme.mutationSet(e.Mutation)
-    for name in pairs(required) do if not set[name:lower()] then return false end end
+function uiTheme.matchesMutation(e,required,minGiant,exclusive)
     local giant=tonumber(e.Giant) or 0
-    return giant==giant and giant>=minGiant
+    if giant~=giant or giant<minGiant then return false end
+    if next(required)==nil then return true end
+    local set=uiTheme.mutationSet(e.Mutation)
+    local count=0
+    for name in pairs(required) do
+        if set[name:lower()] then count=count+1 end
+    end
+    return (exclusive and count==1) or (not exclusive and count>0)
 end
 function uiTheme.mutationText(value)
     if type(value)=="string" then return value=="" and "Normal" or (value:gsub("%s*%+%s*"," + ")) end
@@ -2527,10 +2532,17 @@ function uiTheme.setupFinder()
     uiTheme.findTab.TextSize=12
     local page=bodyPage()
     uiTheme.findPage=page
-    local heading=pageLabel(page,"Поиск",12,5,110,26)
+    local heading=pageLabel(page,"Поиск",12,5,88,26)
     local kind="Pet"
-    local modeButton=incomeButton(page,"Питомцы  ·  сменить",126,6,214,28)
-    modeButton.TextSize=12
+    local eggChoice,fruitChoice=nil,nil
+    local exclusive=true
+    local clearRows
+    local modeButtons={}
+    for i,opt in ipairs({{"Pet","Питомцы"},{"Fruit","Фрукты"},{"Egg","Яйца"}}) do
+        local b=incomeButton(page,opt[2],103+(i-1)*81,6,76,28)
+        b.TextSize=11;modeButtons[opt[1]]=b
+        b.BackgroundColor3=opt[1]=="Pet" and uiTheme.accentSoft or uiTheme.card
+    end
     heading.Font=Enum.Font.GothamBold;heading.TextSize=18
     local go=incomeButton(page,"Найти",350,6,118,28)
     go.BackgroundColor3=uiTheme.accent
@@ -2547,16 +2559,63 @@ function uiTheme.setupFinder()
     local maxPrice=field("0",266,202)
     local fruitFilter=incomeButton(page,"Мутации: любые  ▾",12,57,242,29)
     fruitFilter.Visible=false;fruitFilter.TextSize=12
+    local eggButton=incomeButton(page,"Яйцо: выбери  ▾",12,89,242,29)
+    eggButton.Visible=false;eggButton.TextSize=13
+    local eggMenu=new("ScrollingFrame",page,{Position=UDim2.fromOffset(10,121),Size=UDim2.fromOffset(460,218),CanvasSize=UDim2.fromOffset(0,math.ceil(#extraNames.Egg/3)*29+8),ScrollBarThickness=4,BackgroundColor3=uiTheme.field,BorderSizePixel=0,Visible=false,Active=true,ZIndex=30})
+    new("UICorner",eggMenu,{CornerRadius=UDim.new(0,9)});glass(eggMenu,0,true)
+    local eggCards={}
+    for i,egg in ipairs(extraNames.Egg) do
+        local nice=egg:gsub("(%l)(%u)","%1 %2")
+        local b=incomeButton(eggMenu,nice,7+((i-1)%3)*149,5+math.floor((i-1)/3)*29,142,25,32)
+        b.TextSize=12;eggCards[egg]=b
+        on(b.Activated,function()
+            if eggChoice~=egg and clearRows then clearRows() end
+            eggChoice=egg;eggButton.Text="Яйцо: "..nice.."  ▾"
+            for key,card in pairs(eggCards) do card.BackgroundColor3=key==eggChoice and uiTheme.accentSoft or uiTheme.card end
+            eggMenu.Visible=false
+        end)
+    end
+    local fruitButton=incomeButton(page,"Фрукты: все  ▾",12,89,242,29)
+    fruitButton.Visible=false;fruitButton.TextSize=12
+    local fruitMenu=new("ScrollingFrame",page,{Position=UDim2.fromOffset(10,121),Size=UDim2.fromOffset(460,218),CanvasSize=UDim2.fromOffset(0,math.ceil((#extraNames.Fruit+1)/3)*29+8),ScrollBarThickness=4,BackgroundColor3=uiTheme.field,BorderSizePixel=0,Visible=false,Active=true,ZIndex=30})
+    new("UICorner",fruitMenu,{CornerRadius=UDim.new(0,9)});glass(fruitMenu,0,true)
+    local fruitCards={}
+    local fruitOptions={""}
+    for _,name in ipairs(extraNames.Fruit) do fruitOptions[#fruitOptions+1]=name end
+    for i,key in ipairs(fruitOptions) do
+        local b=incomeButton(fruitMenu,key=="" and "Все фрукты" or key,7+((i-1)%3)*149,5+math.floor((i-1)/3)*29,142,25,32)
+        b.TextSize=11;fruitCards[key]=b
+        b.BackgroundColor3=key=="" and uiTheme.accentSoft or uiTheme.card
+        on(b.Activated,function()
+            local picked=key~="" and key or nil
+            if fruitChoice~=picked and clearRows then clearRows() end
+            fruitChoice=picked;fruitButton.Text=picked and ("Фрукт: "..picked.."  ▾") or "Фрукты: все  ▾"
+            for name,card in pairs(fruitCards) do card.BackgroundColor3=name==(fruitChoice or "") and uiTheme.accentSoft or uiTheme.card end
+            fruitMenu.Visible=false
+        end)
+    end
+    local groupButton=incomeButton(page,"Список: все  ▾",266,89,202,29)
+    groupButton.Visible=false;groupButton.TextSize=12
+    local groupMenu=new("ScrollingFrame",page,{Position=UDim2.fromOffset(266,121),Size=UDim2.fromOffset(202,218),CanvasSize=UDim2.fromOffset(0,0),ScrollBarThickness=4,BackgroundColor3=uiTheme.field,BorderSizePixel=0,Visible=false,Active=true,ZIndex=30})
+    new("UICorner",groupMenu,{CornerRadius=UDim.new(0,9)});glass(groupMenu,0,true)
     local chosen={}
     local mutationNames={"Sugarplum","Shiny","Wet","Bloom","Electric","Chocolate","Gold","Toxic","Gingerbread","Candy Cane","Diamond","Rainbow","Volcanic","Dark Matter","Frozen","Void","Astral","Nebula","Divine","Jolly","Glitched","Aurora"}
     local filterPanel=new("Frame",page,{Position=UDim2.fromOffset(10,89),Size=UDim2.fromOffset(460,250),BackgroundColor3=uiTheme.surface,BorderSizePixel=0,Visible=false,Active=true,ZIndex=30})
     new("UICorner",filterPanel,{CornerRadius=UDim.new(0,9)});glass(filterPanel,0,true)
-    local filterTitle=pageLabel(filterPanel,"Выбрать мутации",12,3,235,23)
+    local filterTitle=pageLabel(filterPanel,"Мутации по отдельности",12,3,235,23)
     filterTitle.ZIndex=32;filterTitle.Font=Enum.Font.GothamBold;filterTitle.TextSize=14
     local resetFilter=incomeButton(filterPanel,"Сброс",256,3,90,23,32)
     local doneFilter=incomeButton(filterPanel,"Готово",353,3,98,23,32)
     doneFilter.BackgroundColor3=uiTheme.accent
     local filterButtons={}
+    local exclusiveButton=incomeButton(filterPanel,"Только одна выбранная мутация: ВКЛ",8,175,444,30,32)
+    exclusiveButton.TextSize=12
+    exclusiveButton.BackgroundColor3=uiTheme.accentSoft
+    on(exclusiveButton.Activated,function()
+        exclusive=not exclusive
+        exclusiveButton.Text="Только одна выбранная мутация: "..(exclusive and "ВКЛ" or "ВЫКЛ")
+        exclusiveButton.BackgroundColor3=exclusive and uiTheme.accentSoft or uiTheme.card
+    end)
     local giantMin=new("TextBox",filterPanel,{Position=UDim2.fromOffset(173,220),Size=UDim2.fromOffset(84,24),Text="0",ClearTextOnFocus=false,BackgroundColor3=uiTheme.field,TextColor3=uiTheme.text,TextSize=13,Font=Enum.Font.Gotham,BorderSizePixel=0,ZIndex=32})
     new("UICorner",giantMin,{CornerRadius=UDim.new(0,6)});glass(giantMin,0,true)
     local giantLabel=pageLabel(filterPanel,"Giant минимум %",12,220,158,24);giantLabel.ZIndex=32;giantLabel.TextSize=12
@@ -2572,11 +2631,13 @@ function uiTheme.setupFinder()
         fruitFilter.Text=count>0 and ("Мутации: "..count.." выбрано  ▾") or "Мутации: любые  ▾"
     end
     for i,name in ipairs(mutationNames) do
-        local b=incomeButton(filterPanel,name,8+((i-1)%3)*150,29+math.floor((i-1)/3)*23,144,21,32)
+        local b=incomeButton(filterPanel,name,8+((i-1)%4)*112,29+math.floor((i-1)/4)*23,106,21,32)
         b.TextSize=11;filterButtons[name]=b
         on(b.Activated,function() chosen[name]=not chosen[name] or nil;updateFilters() end)
     end
-    on(fruitFilter.Activated,function() if not uiTheme.findBusy then filterPanel.Visible=not filterPanel.Visible end end)
+    on(fruitFilter.Activated,function() if not uiTheme.findBusy then eggMenu.Visible=false;fruitMenu.Visible=false;groupMenu.Visible=false;filterPanel.Visible=not filterPanel.Visible end end)
+    on(eggButton.Activated,function() if not uiTheme.findBusy then filterPanel.Visible=false;fruitMenu.Visible=false;groupMenu.Visible=false;eggMenu.Visible=not eggMenu.Visible end end)
+    on(fruitButton.Activated,function() if not uiTheme.findBusy then filterPanel.Visible=false;eggMenu.Visible=false;groupMenu.Visible=false;fruitMenu.Visible=not fruitMenu.Visible end end)
     on(resetFilter.Activated,function() chosen={};giantMin.Text="0";updateFilters() end)
     on(doneFilter.Activated,function() filterPanel.Visible=false end)
     local unitMenu=new("ScrollingFrame",page,{Position=UDim2.fromOffset(122,88),Size=UDim2.fromOffset(132,210),CanvasSize=UDim2.fromOffset(0,28*#units),ScrollBarThickness=4,BackgroundColor3=uiTheme.field,BorderSizePixel=0,Visible=false,ZIndex=30})
@@ -2594,6 +2655,8 @@ function uiTheme.setupFinder()
     local empty=pageLabel(results,"Здесь появятся подходящие предложения",12,15,431,28)
     empty.TextColor3=uiTheme.muted;empty.TextSize=13
     local rows,seen={},{}
+    local activeGroups,groupCards={},{}
+    local groupChoice=nil
     local scanning,cancelled=false,false
     local confirming=nil
     local function status(s) if alive then info.Text=s end end
@@ -2614,39 +2677,83 @@ function uiTheme.setupFinder()
         if ok and type(r)=="table" then return r end
         return nil
     end
-    local function clearRows()
+    clearRows=function()
         resetConfirm()
         for _,r in ipairs(rows) do r.row:Destroy() end
         rows={};seen={};results.CanvasSize=UDim2.fromOffset(0,0);results.CanvasPosition=Vector2.zero
+        activeGroups={};groupChoice=nil;groupButton.Text="Список: все  ▾";groupMenu.Visible=false
+        for _,b in pairs(groupCards) do b.Visible=false end
         empty.Visible=true;empty.Text="Здесь появятся подходящие предложения"
     end
     local function orderRows()
-        if kind=="Fruit" then
+        if kind~="Pet" then
             table.sort(rows,function(a,b)
                 if a.price==b.price then return a.id<b.id end
                 return a.price<b.price
             end)
         end
-        local y=5
+        local y,visible=5,0
+        local counts={}
         for _,item in ipairs(rows) do
-            item.row.Position=UDim2.fromOffset(5,y)
-            y=y+item.height+5
+            for _,name in ipairs(activeGroups) do
+                if item.mutations[name:lower()] then counts[name]=(counts[name] or 0)+1 end
+            end
+            local show=not groupChoice or item.mutations[groupChoice:lower()]==true
+            item.row.Visible=show
+            if show then
+                item.row.Position=UDim2.fromOffset(5,y)
+                y=y+item.height+5;visible=visible+1
+            end
         end
         results.CanvasSize=UDim2.fromOffset(0,y+5)
+        empty.Visible=visible==0
+        if visible==0 then empty.Text=scanning and "Поиск предложений…" or "В этом списке ничего не найдено" end
+        for _,b in pairs(groupCards) do b.Visible=false end
+        for i,name in ipairs(activeGroups) do
+            local b=groupCards[name]
+            b.Visible=true;b.Position=UDim2.fromOffset(5,4+(i-1)*29)
+            b.Text=name.." ("..(counts[name] or 0)..")"
+            b.BackgroundColor3=groupChoice==name and uiTheme.accentSoft or uiTheme.card
+        end
+        groupMenu.CanvasSize=UDim2.fromOffset(0,#activeGroups*29+8)
+        groupButton.Text=groupChoice and (groupChoice.." ("..(counts[groupChoice] or 0)..")  ▾") or "Список: все  ▾"
     end
-    on(modeButton.Activated,function()
-        if scanning or locked() then status("Сначала останови поиск и автоторговлю.");return end
-        kind=kind=="Pet" and "Fruit" or "Pet"
-        modeButton.Text=kind=="Pet" and "Питомцы  ·  сменить" or "Фрукты  ·  сменить"
-        modeButton.BackgroundColor3=kind=="Fruit" and uiTheme.accentSoft or uiTheme.card
-        amountTitle.Text=kind=="Pet" and "Доход от" or "Все выбранные мутации"
-        amount.Visible=kind=="Pet";unitButton.Visible=kind=="Pet";fruitFilter.Visible=kind=="Fruit"
-        unitMenu.Visible=false;filterPanel.Visible=false;clearRows()
-        status(kind=="Fruit" and "Выбери мутации. Результаты: дешёвые сначала." or "Выбери доход и нажми «Найти».")
+    for _,name in ipairs(mutationNames) do
+        local b=incomeButton(groupMenu,name,5,4,190,25,32)
+        b.Visible=false;b.TextSize=12;groupCards[name]=b
+        on(b.Activated,function()
+            if uiTheme.findBusy and not scanning then return end
+            resetConfirm();groupChoice=name;groupMenu.Visible=false;results.CanvasPosition=Vector2.zero
+            orderRows()
+        end)
+    end
+    on(groupButton.Activated,function()
+        if #activeGroups==0 or (uiTheme.findBusy and not scanning) then return end
+        eggMenu.Visible=false;fruitMenu.Visible=false;filterPanel.Visible=false
+        groupMenu.Visible=not groupMenu.Visible
     end)
+    local function selectMode(target)
+        if kind==target then return end
+        if scanning or locked() then status("Сначала останови поиск и автоторговлю.");return end
+        kind=target
+        for key,b in pairs(modeButtons) do b.BackgroundColor3=key==kind and uiTheme.accentSoft or uiTheme.card end
+        amountTitle.Text=kind=="Pet" and "Доход от" or "Мутации по отдельности"
+        amount.Visible=kind=="Pet";unitButton.Visible=kind=="Pet";fruitFilter.Visible=kind~="Pet"
+        eggButton.Visible=kind=="Egg";fruitButton.Visible=kind=="Fruit";groupButton.Visible=kind~="Pet"
+        info.Position=UDim2.fromOffset(12,kind~="Pet" and 120 or 89)
+        results.Position=UDim2.fromOffset(9,kind~="Pet" and 155 or 124)
+        results.Size=UDim2.fromOffset(462,kind~="Pet" and 185 or 216)
+        unitMenu.Visible=false;filterPanel.Visible=false;eggMenu.Visible=false;fruitMenu.Visible=false;groupMenu.Visible=false;clearRows()
+        status(kind=="Egg" and "Выбери яйцо и мутации. Дешёвые сначала." or kind=="Fruit" and "Выбери мутации. Дешёвые сначала." or "Выбери доход и нажми «Найти».")
+    end
+    for key,b in pairs(modeButtons) do
+        local target=key
+        on(b.Activated,function() selectMode(target) end)
+    end
     local function addRow(e,n,estimated)
-        local fruit=kind=="Fruit"
-        local height=fruit and 104 or 67
+        local resultKind=kind
+        local isItem=kind~="Pet"
+        local height=isItem and 104 or 67
         local y=#rows*(height+5)+5
         local row=new("Frame",results,{Position=UDim2.fromOffset(5,y),Size=UDim2.fromOffset(443,height),BackgroundColor3=uiTheme.card,BorderSizePixel=0})
         new("UICorner",row,{CornerRadius=UDim.new(0,8)});glass(row,0,true)
@@ -2656,10 +2763,10 @@ function uiTheme.setupFinder()
         local name=pageLabel(row,tostring(e.Name),10,3,290,22);name.Font=Enum.Font.GothamBold;name.TextSize=14
         local mutations=uiTheme.mutationText(e.Mutation)
         local giant=(tonumber(e.Giant) or 0)>0 and (" · Giant +"..e.Giant.."%") or ""
-        local detail=pageLabel(row,(fruit and "" or tostring(e.Tier).." · ")..mutations..giant,10,24,294,fruit and 75 or 18)
-        detail.TextColor3=uiTheme.muted;detail.TextSize=11;detail.TextWrapped=fruit
+        local detail=pageLabel(row,(isItem and "" or tostring(e.Tier).." · ")..mutations..giant,10,24,294,isItem and 75 or 18)
+        detail.TextColor3=uiTheme.muted;detail.TextSize=11;detail.TextWrapped=isItem
         detail.TextYAlignment=Enum.TextYAlignment.Top
-        if not fruit then
+        if not isItem then
             detail.TextTruncate=Enum.TextTruncate.AtEnd
             local income=pageLabel(row,(estimated and "≈ " or "")..formatIncome(n),10,43,284,20)
             income.TextColor3=Color3.fromRGB(103,232,184);income.Font=Enum.Font.GothamBold;income.TextSize=14
@@ -2668,7 +2775,7 @@ function uiTheme.setupFinder()
         price.TextXAlignment=Enum.TextXAlignment.Center;price.Font=Enum.Font.GothamBold
         local button=incomeButton(row,"Купить",312,29,121,30)
         button.BackgroundColor3=uiTheme.green
-        local item={row=row,button=button,done=false,price=e.Price,id=e.Id,height=height}
+        local item={row=row,button=button,done=false,price=e.Price,id=e.Id,height=height,mutations=uiTheme.mutationSet(e.Mutation)}
         rows[#rows+1]=item
         empty.Visible=false
         button.Activated:Connect(function()
@@ -2690,7 +2797,9 @@ function uiTheme.setupFinder()
                 local code=r and r.code or "Нет ответа"
                 if r and r.ok~=false and (code=="Bought" or code=="Inbox") then
                     item.done=true;button.Text=code=="Inbox" and "В Inbox" or "Куплено";button.BackgroundColor3=uiTheme.field
-                    if fruit then sessionStats.fruitBuys=sessionStats.fruitBuys+1 else sessionStats.petBuys=sessionStats.petBuys+1 end
+                    if resultKind=="Fruit" then sessionStats.fruitBuys=sessionStats.fruitBuys+1
+                    elseif resultKind=="Egg" then sessionStats.eggBuys=sessionStats.eggBuys+1
+                    else sessionStats.petBuys=sessionStats.petBuys+1 end
                     sessionStats.spent=sessionStats.spent+e.Price
                     refreshStats();refreshBalance();status("Куплено: "..e.Name.." · "..e.Price.." P")
                     record("Ручная покупка: "..e.Name.." "..e.Price.." P")
@@ -2711,17 +2820,24 @@ function uiTheme.setupFinder()
         if kind=="Pet" then a=tonumber((amount.Text:gsub(",","."))) end
         local cap=tonumber((maxPrice.Text:gsub(",",".")))
         local minGiant=0
-        if kind=="Fruit" then minGiant=tonumber(giantMin.Text) end
+        if kind~="Pet" then minGiant=tonumber(giantMin.Text) end
+        if kind=="Egg" and not eggChoice then status("Сначала выбери конкретное яйцо.");eggMenu.Visible=true;return end
         if not a or a~=a or a<0 or a*unitValues[unit]>=math.huge or not cap or cap~=cap or cap<0 or cap>=math.huge or not minGiant or minGiant~=minGiant or minGiant<0 or minGiant>=math.huge then status("Проверь доход, цену и Giant.");return end
         local minimum=a*unitValues[unit]
         local required={}
         for name,v in pairs(chosen) do if v then required[name]=true end end
         local scanKind=kind
-        local categories=scanKind=="Fruit" and extraNames.Fruit or tiers
-        unitMenu.Visible=false;filterPanel.Visible=false;clearRows()
+        local categories=scanKind=="Egg" and {eggChoice} or scanKind=="Fruit" and (fruitChoice and {fruitChoice} or extraNames.Fruit) or tiers
+        local scanExclusive=exclusive
+        unitMenu.Visible=false;filterPanel.Visible=false;eggMenu.Visible=false;fruitMenu.Visible=false;groupMenu.Visible=false;clearRows()
+        if scanKind~="Pet" then
+            for _,name in ipairs(mutationNames) do if required[name] then activeGroups[#activeGroups+1]=name end end
+            groupChoice=activeGroups[1]
+        end
         empty.Text="Поиск предложений…"
         scanning=true;cancelled=false;uiTheme.findBusy=true;go.Text="Стоп"
         go.BackgroundColor3=uiTheme.red
+        orderRows()
         task.spawn(function()
             local unknown,failed,checked=0,0,0
             local ok,err=pcall(function()
@@ -2754,8 +2870,8 @@ function uiTheme.setupFinder()
                             if type(e)=="table" and type(e.Id)=="string" and not seen[e.Id] and e.Mine==false and e.Currency=="Points" and type(e.Price)=="number" and e.Price==e.Price and e.Price>0 and e.Price<math.huge then
                                 seen[e.Id]=true
                                 if cap==0 or e.Price<=cap then
-                                    if scanKind=="Fruit" then
-                                        if uiTheme.fruitMatches(e,required,minGiant) then addRow(e,0,false) end
+                                    if scanKind~="Pet" then
+                                        if (e.Tier==tier or (scanKind=="Fruit" and e.Name==tier)) and uiTheme.matchesMutation(e,required,minGiant,scanExclusive) then addRow(e,0,false) end
                                     else
                                         local n=tonumber(e.Income);local estimated=false
                                         if not n or n~=n or n<=0 or n>=math.huge then n=offlineIncome(e.Tier,e.Mutation,e.Giant,e.Name);estimated=true end
@@ -2799,7 +2915,7 @@ function uiTheme.finishAppearance()
     for _,b in ipairs({petTab,extraButtons.Egg,extraButtons.Fruit,resaleTab,settingsTab,uiTheme.findTab}) do
         b.BackgroundTransparency=0.10;b.TextSize=13
     end
-    title.TextSize=17;title.Text="Danzler Market 11.3"
+    title.TextSize=17;title.Text="Danzler Market 11.5"
     status.TextColor3=Color3.fromRGB(153,232,221)
     start.TextSize=14;check.TextSize=13;statsButton.TextSize=13
     profitText.TextSize=13
