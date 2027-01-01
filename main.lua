@@ -1,4 +1,4 @@
--- Danzler Market v11.8 / mutation count range, multi-fruit selection, mutation combination modes, Giant range, fruit selection, smart resale, translucent interface, configurable AFK, training helper, free multiplier guard and live statistics.
+-- Danzler Market v11.15 / mutation count range, multi-fruit selection, mutation combination modes, Giant range, fruit selection, smart resale, translucent interface, configurable AFK, training helper, free multiplier guard and live statistics.
 local env=type(getgenv)=="function" and getgenv() or _G
 if type(env.DanzlerMarketStop)=="function" then pcall(env.DanzlerMarketStop) end
 local player=game.Players.LocalPlayer
@@ -77,7 +77,7 @@ local function box(key,d,x,y,w)
     new("UICorner",b,{CornerRadius=UDim.new(0,7)});glass(b,0.06,true)
     boxes[key]=b;return b
 end
-local title=label("Danzler Market  /  11.8",20,12,265,28)
+local title=label("Danzler Market  /  11.15",20,12,265,28)
 title.Font=Enum.Font.GothamBold
 title.TextSize=17
 title.Active=true
@@ -919,6 +919,7 @@ local function cleanup()
     if alive then save() end
     alive=false;running=false
     if uiTheme.clearEsp then uiTheme.clearEsp() end
+    if uiTheme.treeFarmClose then uiTheme.treeFarmClose() end
     for _,c in ipairs(links) do pcall(function() c:Disconnect() end) end
     if gui.Parent then gui:Destroy() end
 end
@@ -926,6 +927,7 @@ env.DanzlerMarketStop=cleanup
 on(gui.Destroying,function()
     alive=false;running=false
     if uiTheme.clearEsp then uiTheme.clearEsp() end
+    if uiTheme.treeFarmClose then uiTheme.treeFarmClose() end
     for _,c in ipairs(links) do pcall(function() c:Disconnect() end) end
 end)
 local inputService=game:GetService("UserInputService")
@@ -1044,6 +1046,7 @@ local function trainingHere(spot)
 end
 farmControls()
 on(farmToggle.Activated,function()
+    if uiTheme.treeFarmActive then farmStatus.Text="Сначала останови рубку деревьев";return end
     farmEnabled=not farmEnabled;farmControls()
     farmAttemptAt=nil;farmAttemptSpot=nil;farmAttemptChar=nil;farmTravelState="idle";farmNextTravel=0
     if farmEnabled then
@@ -2994,10 +2997,1185 @@ function uiTheme.finishAppearance()
     for _,b in ipairs({petTab,extraButtons.Egg,extraButtons.Fruit,resaleTab,settingsTab,uiTheme.findTab}) do
         b.BackgroundTransparency=0.10;b.TextSize=13
     end
-    title.TextSize=17;title.Text="Danzler Market 11.8"
+    title.TextSize=17;title.Text="Danzler Market 11.15"
     status.TextColor3=Color3.fromRGB(153,232,221)
     start.TextSize=14;check.TextSize=13;statsButton.TextSize=13
     profitText.TextSize=13
 end
 uiTheme.finishAppearance()
 
+-- Tree farm window (user-provided module, separate scope).
+function uiTheme.openTreeFarm()
+    if uiTheme.treeFarmClose then uiTheme.treeFarmClose();return end
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local character = player.Character or player.CharacterAdded:Wait()
+local rootPart = character:WaitForChild("HumanoidRootPart")
+
+-- ================= НАСТРОЙКИ =================
+-- Настройки постепенного ТП (медленный режим)
+local STEP_SIZE = 1.6           -- длина одного шага в студах
+local STEP_DELAY = 0.01         -- пауза между шагами в секундах
+
+-- Настройки полета (Tween)
+local TWEEN_SPEED = 10          -- скорость полета
+local TREE_HEIGHT_OFFSET = 2
+local HEIGHT_OFFSET = 5         -- запас по высоте, чтобы не проваливаться под пол
+
+-- Настройки фарма
+local CHECK_TREE_EXISTS = false -- false = рубит все точки подряд (без пропусков)
+local TREE_CHECK_RADIUS = 10    -- радиус поиска ствола/кроны вокруг точки
+local TREE_MIN_HEIGHT = 2       -- мин. высота над землёй
+local CHOP_DURATION = 2         -- зоны 26–28
+local ZONE_29_CHOP_DURATION = 33 -- запасной лимит без Health
+local SMART_CHOP_LIMIT = 33      -- общий лимит на дерево
+local NO_DAMAGE_LIMIT = 4        -- пропуск, если Health не уменьшается
+local FRUIT_SEARCH_TIME = 3     -- ожидание появления плода
+local FRUIT_SCAN_RADIUS = 50   -- поиск плодов вокруг точки
+local EMPTY_RECHECK_TIME = 1.2 -- даем объектам прогрузиться
+local WAIT_AFTER_COLLECT = 0.5  -- пауза после сбора фрукта
+local CYCLE_DELAY = 2           -- пауза в безопасной зоне после сдачи фрукта
+local RESPAWN_SETTLE = 0       -- после сброса таймера начинать сразу
+local DELIVERY_CONFIRM_TIME = 4 -- ожидание подтверждения в инвентаре
+local FALLBACK_WAIT = 180       -- сколько секунд ждать, если таймер не найден на экране
+
+-- Координаты
+local SAFE_ZONE = Vector3.new(77.822, 2.790, 19.811)
+
+local ZONES = {
+	["Зона 26"] = {
+		Vector3.new(1547.295, 5.392, 25.930),
+		Vector3.new(1523.686, 5.122, 31.034),
+		Vector3.new(1530.512, 5.371, 2.417),
+		Vector3.new(1520.401, 5.186, -26.142),
+		Vector3.new(1546.675, 5.351, -33.565),
+	},
+	["Зона 27"] = {
+		Vector3.new(1598.372, 4.527, 27.490),
+		Vector3.new(1571.364, 5.006, 33.969),
+		Vector3.new(1586.158, 5.190, 1.304),
+		Vector3.new(1578.315, 2.790, -21.157),
+		Vector3.new(1597.366, 3.689, -28.313),
+	},
+	["Зона 28"] = {
+		Vector3.new(1654.004, 4.850, 33.748),
+		Vector3.new(1634.013, 4.899, 25.542),
+		Vector3.new(1644.735, 4.921, 5.866),
+		Vector3.new(1633.462, 5.190, -27.981),
+		Vector3.new(1656.112, 5.190, -28.921),
+	},
+	["Зона 29"] = {
+		Vector3.new(1691.923, 4.968, 27.883),
+		Vector3.new(1713.561, 5.190, 34.288),
+		Vector3.new(1696.853, 5.168, 3.283),
+		Vector3.new(1716.418, 5.190, -32.945),
+		Vector3.new(1692.513, 3.327, -36.005),
+	}
+}
+
+local ZONE_ORDER = {"Зона 26","Зона 27","Зона 28","Зона 29"}
+local selectedZones = {}
+for _, zone in ipairs(ZONE_ORDER) do selectedZones[zone] = true end
+local farmRunning = false
+local farmLoopActive = false
+local deliveryCheckActive = false
+local respawn = {generation=0,readyAt=0,last=nil,phase="idle"}
+local moveMode = 1
+local isMoving = false
+local currentTween = nil
+local function getTargetTrees()
+	local list = {}
+	for _, zone in ipairs(ZONE_ORDER) do
+		if selectedZones[zone] then
+			for _, pos in ipairs(ZONES[zone]) do list[#list+1] = pos end
+		end
+	end
+	return list
+end
+
+if playerGui:FindFirstChild("TreeFarmGUI") then
+	playerGui.TreeFarmGUI:Destroy()
+end
+
+-- ================= СОЗДАНИЕ GUI =================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "TreeFarmGUI"
+screenGui.DisplayOrder = 995
+screenGui.ResetOnSpawn = false
+screenGui.Parent = playerGui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 300, 0, 440)
+mainFrame.Position = UDim2.new(0.05, 0, 0.12, 0)
+mainFrame.BackgroundColor3 = Color3.fromRGB(28, 28, 35)
+mainFrame.BorderSizePixel = 0
+mainFrame.Parent = screenGui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 10)
+mainCorner.Parent = mainFrame
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(60, 60, 75)
+mainStroke.Thickness = 1.5
+mainStroke.Parent = mainFrame
+
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 32)
+header.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
+header.BorderSizePixel = 0
+header.Parent = mainFrame
+
+local headerCorner = Instance.new("UICorner")
+headerCorner.CornerRadius = UDim.new(0, 10)
+headerCorner.Parent = header
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -40, 1, 0)
+title.Position = UDim2.new(0, 12, 0, 0)
+title.BackgroundTransparency = 1
+title.Text = "Рубка деревьев"
+title.TextColor3 = Color3.fromRGB(240, 240, 250)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = header
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 24, 0, 24)
+closeBtn.Position = UDim2.new(1, -28, 0, 4)
+closeBtn.BackgroundColor3 = Color3.fromRGB(190, 60, 60)
+closeBtn.Text = "X"
+closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 12
+closeBtn.Parent = header
+
+local closeCorner = Instance.new("UICorner")
+closeCorner.CornerRadius = UDim.new(0, 6)
+closeCorner.Parent = closeBtn
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -20, 0, 25)
+statusLabel.Position = UDim2.new(0, 10, 0, 38)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Статус: Остановлен"
+statusLabel.TextColor3 = Color3.fromRGB(180, 180, 200)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 12
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.Parent = mainFrame
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Size = UDim2.new(1, -20, 0, 36)
+toggleBtn.Position = UDim2.new(0, 10, 0, 68)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(50, 160, 85)
+toggleBtn.Text = "ЗАПУСТИТЬ ФАРМ"
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 14
+toggleBtn.Parent = mainFrame
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(0, 8)
+toggleCorner.Parent = toggleBtn
+
+local modeBtn = Instance.new("TextButton")
+modeBtn.Size = UDim2.new(1, -20, 0, 32)
+modeBtn.Position = UDim2.new(0, 10, 0, 152)
+modeBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 65)
+modeBtn.Text = "Режим: Постепенный ТП"
+modeBtn.TextColor3 = Color3.fromRGB(220, 220, 235)
+modeBtn.Font = Enum.Font.GothamSemibold
+modeBtn.TextSize = 13
+modeBtn.Parent = mainFrame
+
+local modeCorner = Instance.new("UICorner")
+modeCorner.CornerRadius = UDim.new(0, 8)
+modeCorner.Parent = modeBtn
+
+local tpTitle = Instance.new("TextLabel")
+tpTitle.Size = UDim2.new(1, -20, 0, 20)
+tpTitle.Position = UDim2.new(0, 10, 0, 192)
+tpTitle.BackgroundTransparency = 1
+tpTitle.Text = "Быстрый телепорт:"
+tpTitle.TextColor3 = Color3.fromRGB(160, 160, 185)
+tpTitle.Font = Enum.Font.GothamBold
+tpTitle.TextSize = 12
+tpTitle.TextXAlignment = Enum.TextXAlignment.Left
+tpTitle.Parent = mainFrame
+
+local function createTpButton(text, pos, size, bgColor)
+	local btn = Instance.new("TextButton")
+	btn.Size = size
+	btn.Position = pos
+	btn.BackgroundColor3 = bgColor
+	btn.Text = text
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Font = Enum.Font.GothamSemibold
+	btn.TextSize = 12
+	btn.Parent = mainFrame
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = btn
+
+	return btn
+end
+
+local safeBtn = createTpButton("База (Safe)", UDim2.new(0, 10, 0, 218), UDim2.new(1, -20, 0, 32), Color3.fromRGB(45, 110, 155))
+local z26Btn  = createTpButton("Зона 26",     UDim2.new(0, 10, 0, 258), UDim2.new(0.5, -14, 0, 34), Color3.fromRGB(65, 65, 85))
+local z27Btn  = createTpButton("Зона 27",     UDim2.new(0.5, 4, 0, 258), UDim2.new(0.5, -14, 0, 34), Color3.fromRGB(65, 65, 85))
+local z28Btn  = createTpButton("Зона 28",     UDim2.new(0, 10, 0, 300), UDim2.new(0.5, -14, 0, 34), Color3.fromRGB(65, 65, 85))
+local z29Btn  = createTpButton("Зона 29",     UDim2.new(0.5, 4, 0, 300), UDim2.new(0.5, -14, 0, 34), Color3.fromRGB(65, 65, 85))
+
+local zoneButtons = {}
+local function renderZones()
+	for zone, btn in pairs(zoneButtons) do
+		btn.BackgroundColor3 = selectedZones[zone] and Color3.fromRGB(49,135,122) or Color3.fromRGB(55,52,71)
+		btn.Text = (selectedZones[zone] and "✓ " or "") .. zone:sub(-2)
+	end
+end
+for i, zone in ipairs(ZONE_ORDER) do
+	local key = zone
+	local btn = createTpButton(zone:sub(-2), UDim2.new((i-1)/4,10,0,112), UDim2.new(0.25,-14,0,32), Color3.fromRGB(49,135,122))
+	zoneButtons[key] = btn
+	btn.Activated:Connect(function()
+		selectedZones[key] = not selectedZones[key]
+		if #getTargetTrees() == 0 then selectedZones[key] = true end
+		renderZones()
+	end)
+end
+renderZones()
+
+local saleEnabled = false
+local saleArmedAt = nil
+local saleChosen = {}
+for _, name in ipairs(extraNames.Fruit) do saleChosen[name] = true end
+local saleButton = createTpButton("Продажа 10 P: ВЫКЛ", UDim2.fromOffset(10,344), UDim2.new(1,-20,0,32), Color3.fromRGB(55,52,71))
+local saleFilterButton = createTpButton("Продавать: все фрукты ▾", UDim2.fromOffset(10,381), UDim2.new(1,-20,0,25), Color3.fromRGB(55,70,90))
+local saleStatus = Instance.new("TextLabel")
+saleStatus.BackgroundTransparency = 1
+saleStatus.Position = UDim2.fromOffset(10,409)
+saleStatus.Size = UDim2.new(1,-20,0,23)
+saleStatus.Text = "Продажа выключена"
+saleStatus.TextColor3 = Color3.fromRGB(186,220,220)
+saleStatus.TextSize = 11
+saleStatus.TextXAlignment = Enum.TextXAlignment.Left
+saleStatus.TextTruncate = Enum.TextTruncate.AtEnd
+saleStatus.Parent = mainFrame
+
+local filter = Instance.new("Frame")
+filter.Size = UDim2.new(1,-12,0,316)
+filter.Position = UDim2.fromOffset(6,112)
+filter.BackgroundColor3 = Color3.fromRGB(30,39,49)
+filter.ZIndex = 20
+filter.Visible = false
+filter.Parent = mainFrame
+local filterScroll = Instance.new("ScrollingFrame")
+filterScroll.Position = UDim2.fromOffset(5,38)
+filterScroll.Size = UDim2.new(1,-10,1,-44)
+filterScroll.CanvasSize = UDim2.fromOffset(0,math.ceil(#extraNames.Fruit/2)*29)
+filterScroll.ScrollBarThickness = 4
+filterScroll.BackgroundTransparency = 1
+filterScroll.ZIndex = 21
+filterScroll.Parent = filter
+local function filterButton(parent,txt,x,y,w,h,z)
+	local b = Instance.new("TextButton")
+	b.Position = UDim2.fromOffset(x,y)
+	b.Size = UDim2.fromOffset(w,h)
+	b.BackgroundColor3 = Color3.fromRGB(54,64,78)
+	b.TextColor3 = Color3.fromRGB(240,245,245)
+	b.Font = Enum.Font.GothamSemibold
+	b.TextSize = 11
+	b.Text = txt
+	b.ZIndex = z
+	b.Parent = parent
+	return b
+end
+local all = filterButton(filter,"Все",5,5,88,27,22)
+local none = filterButton(filter,"Ничего",98,5,88,27,22)
+local done = filterButton(filter,"Готово",191,5,92,27,22)
+local fruitButtons = {}
+local function renderSaleFilter()
+	local count = 0
+	for name, btn in pairs(fruitButtons) do
+		if saleChosen[name] then count = count + 1 end
+		btn.Text = (saleChosen[name] and "✓ " or "") .. name
+		btn.BackgroundColor3 = saleChosen[name] and Color3.fromRGB(49,113,103) or Color3.fromRGB(54,64,78)
+	end
+	saleFilterButton.Text = "Продавать: " .. (count == #extraNames.Fruit and "все фрукты" or tostring(count) .. " видов") .. " ▾"
+end
+for i, name in ipairs(extraNames.Fruit) do
+	local key = name
+	local b = filterButton(filterScroll,name,((i-1)%2)*139,math.floor((i-1)/2)*29,135,25,22)
+	fruitButtons[key] = b
+	b.Activated:Connect(function() saleChosen[key] = not saleChosen[key];renderSaleFilter() end)
+end
+all.Activated:Connect(function() for _, name in ipairs(extraNames.Fruit) do saleChosen[name] = true end;renderSaleFilter() end)
+none.Activated:Connect(function() for _, name in ipairs(extraNames.Fruit) do saleChosen[name] = false end;renderSaleFilter() end)
+done.Activated:Connect(function() filter.Visible = false end)
+saleFilterButton.Activated:Connect(function() filter.Visible = not filter.Visible end)
+renderSaleFilter()
+saleButton.Activated:Connect(function()
+	if saleEnabled then
+		saleEnabled = false
+		saleButton.Text = "Продажа 10 P: ВЫКЛ"
+		saleButton.BackgroundColor3 = Color3.fromRGB(55,52,71)
+		saleStatus.Text = "Продажа выключена"
+	elseif saleArmedAt and os.clock()-saleArmedAt < 8 then
+		saleEnabled = true
+		saleArmedAt = nil
+		saleButton.Text = "Продажа 10 P: ВКЛ"
+		saleButton.BackgroundColor3 = Color3.fromRGB(49,135,122)
+	else
+		saleArmedAt = os.clock()
+		saleStatus.Text = "Старые и новые, включая редкие: нажми еще раз"
+	end
+end)
+
+-- ================= ПЕРЕТАСКИВАНИЕ ОКНА =================
+local dragging, dragInput, dragStart, startPos
+
+header.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = mainFrame.Position
+
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+			end
+		end)
+	end
+end)
+
+header.InputChanged:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		dragInput = input
+	end
+end)
+
+local dragConnection = UserInputService.InputChanged:Connect(function(input)
+	if input == dragInput and dragging then
+		local delta = input.Position - dragStart
+		mainFrame.Position = UDim2.new(
+			startPos.X.Scale, startPos.X.Offset + delta.X,
+			startPos.Y.Scale, startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+-- ================= ЛОГИКА ПЕРЕДВИЖЕНИЯ И ФАРМА =================
+local characterConnection = player.CharacterAdded:Connect(function(newChar)
+	character = newChar
+	rootPart = newChar:WaitForChild("HumanoidRootPart")
+end)
+
+local function cancelMovement()
+	isMoving = false
+	if currentTween then
+		currentTween:Cancel()
+		currentTween = nil
+	end
+end
+
+local function moveTo(targetPos, heightOffset)
+	if not rootPart or not rootPart.Parent then return end
+	cancelMovement()
+
+	local goalPos = targetPos + Vector3.new(0, heightOffset or HEIGHT_OFFSET, 0)
+	local targetCFrame = CFrame.new(goalPos)
+	isMoving = true
+
+	local oldAnchored = rootPart.Anchored
+	rootPart.AssemblyLinearVelocity = Vector3.zero
+	rootPart.AssemblyAngularVelocity = Vector3.zero
+
+	if moveMode == 1 then
+		while isMoving and rootPart and rootPart.Parent do
+			local currentPos = rootPart.Position
+			local diff = goalPos - currentPos
+			local dist = diff.Magnitude
+
+			rootPart.AssemblyLinearVelocity = Vector3.zero
+			rootPart.AssemblyAngularVelocity = Vector3.zero
+
+			if dist <= STEP_SIZE then
+				rootPart.CFrame = targetCFrame
+				break
+			end
+
+			local nextPos = currentPos + (diff.Unit * STEP_SIZE)
+			if nextPos.Y < goalPos.Y then
+				nextPos = Vector3.new(nextPos.X, goalPos.Y, nextPos.Z)
+			end
+			rootPart.CFrame = CFrame.new(nextPos)
+			task.wait(STEP_DELAY)
+		end
+
+	elseif moveMode == 2 then
+		rootPart.Anchored = true
+		local distance = (rootPart.Position - goalPos).Magnitude
+		local time = math.max(distance / TWEEN_SPEED, 0.1)
+		currentTween = TweenService:Create(
+			rootPart,
+			TweenInfo.new(time, Enum.EasingStyle.Linear),
+			{ CFrame = targetCFrame }
+		)
+		currentTween:Play()
+		currentTween.Completed:Wait()
+		currentTween = nil
+		rootPart.Anchored = oldAnchored
+
+	else
+		rootPart.CFrame = targetCFrame
+	end
+
+	if rootPart and rootPart.Parent then
+		rootPart.AssemblyLinearVelocity = Vector3.zero
+		rootPart.Anchored = oldAnchored
+	end
+
+	isMoving = false
+end
+
+local function isTreePresent(treePos)
+	if not CHECK_TREE_EXISTS then return true end
+
+	local overlapParams = OverlapParams.new()
+	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+	overlapParams.FilterDescendantsInstances = { character }
+
+	local boxCenter = treePos + Vector3.new(0, TREE_MIN_HEIGHT + 4, 0)
+	local boxSize = Vector3.new(TREE_CHECK_RADIUS * 2, 10, TREE_CHECK_RADIUS * 2)
+	local parts = workspace:GetPartBoundsInBox(CFrame.new(boxCenter), boxSize, overlapParams)
+
+	for _, part in ipairs(parts) do
+		if part.Transparency < 0.9 and not (part.Parent and part.Parent:FindFirstChildOfClass("Humanoid")) then
+			return true
+		end
+	end
+
+	return false
+end
+
+-- Читает таймер "Новые деревья в M:SS" с экрана (возвращает секунды или nil)
+local function getTreeRespawnSeconds()
+	for _, obj in ipairs(playerGui:GetDescendants()) do
+		if obj:IsA("TextLabel") and obj.Visible and obj.Text ~= "" then
+			local txt = obj.Text
+			if string.find(txt, "Новые деревья") or string.find(txt, "New trees") then
+				local mins, secs = string.match(txt, "(%d+):(%d+)")
+				if mins and secs then
+					return tonumber(mins) * 60 + tonumber(secs)
+				end
+			end
+		end
+	end
+	return nil
+end
+
+-- Observe the visible countdown continuously during the farm run.
+local function observeRespawn()
+	local live = getTreeRespawnSeconds()
+	if live == nil then return end
+	if respawn.last ~= nil and live > respawn.last + 10 then
+		respawn.generation = respawn.generation + 1
+		respawn.readyAt = tick() + RESPAWN_SETTLE
+		if respawn.phase == "approach" or respawn.phase == "pickupApproach" then
+			cancelMovement()
+		end
+	end
+	respawn.last = live
+	if live<=7 and (respawn.phase=="approach" or respawn.phase=="pickupApproach") then cancelMovement() end
+end
+local function routeStale(generation)
+	return respawn.generation~=generation or (respawn.last~=nil and respawn.last<=7)
+end
+local function waitAfterReset()
+	while farmRunning and tick() < respawn.readyAt do
+		statusLabel.Text = "Статус: Новые деревья · жду " .. math.ceil(respawn.readyAt - tick()) .. " сек"
+		task.wait(0.2)
+	end
+	return farmRunning
+end
+local function goSafe()
+	respawn.phase = "delivery"
+	moveTo(SAFE_ZONE, 0)
+	respawn.phase = "idle"
+	if not farmRunning then return false end
+	return rootPart and rootPart.Parent and (rootPart.Position-SAFE_ZONE).Magnitude <= 7
+end
+local function waitForTreesRespawn(routeGeneration)
+	statusLabel.Text = "Статус: Возврат в безопасную зону"
+	if not goSafe() then return false end
+	while farmRunning and respawn.generation == routeGeneration do
+		if respawn.last == nil then
+			statusLabel.Text = "Статус: Таймер деревьев не найден"
+		else
+			statusLabel.Text = string.format("Статус: Жду обновление (%d:%02d)",math.floor(respawn.last/60),respawn.last%60)
+		end
+		task.wait(0.5)
+	end
+	return waitAfterReset()
+end
+
+-- Улучшенная экипировка топора (1-й слот)
+local function equipAxeSlot1()
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+	local function isAxe(tool)
+		if not tool then return false end
+		local name = string.lower(tool.Name)
+		return string.find(name, "axe") or string.find(name, "топор") or string.find(name, "pick") or string.find(name, "chop")
+	end
+
+	local currentTool = character:FindFirstChildOfClass("Tool")
+	if isAxe(currentTool) then
+		return currentTool
+	end
+
+	VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.One, false, game)
+	task.wait(0.08)
+	VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.One, false, game)
+	task.wait(0.25)
+
+	currentTool = character:FindFirstChildOfClass("Tool")
+	if isAxe(currentTool) then
+		return currentTool
+	end
+
+	local backpack = player:FindFirstChild("Backpack")
+	if backpack and humanoid then
+		local foundTool = nil
+		for _, item in ipairs(backpack:GetChildren()) do
+			if item:IsA("Tool") and isAxe(item) then
+				foundTool = item
+				break
+			end
+		end
+		if foundTool then
+			humanoid:EquipTool(foundTool)
+			task.wait(0.25)
+			return foundTool
+		end
+	end
+
+	return nil
+end
+
+local fruitNameSet = {}
+for _, name in ipairs(extraNames.Fruit) do fruitNameSet[name:lower()] = true end
+local function looksLikeFruit(prompt)
+	local txt = (prompt.ObjectText .. " " .. prompt.ActionText):lower()
+	if txt:find("fruit",1,true) or txt:find("фрукт",1,true) or txt:find("Фрукт",1,true) or txt:find("плод",1,true) or txt:find("Плод",1,true) then return true end
+	for _,word in ipairs({"инжир","Инжир","персик","Персик","ягода","Ягода","папай","Папай"}) do
+		if txt:find(word,1,true) then return true end
+	end
+	for name in pairs(fruitNameSet) do
+		if txt:find(name,1,true) then return true end
+	end
+	local node = prompt.Parent
+	for _=1,5 do
+		if not node or node==workspace then break end
+		for _,key in ipairs({"Fruit","FruitName","FruitType"}) do
+			local fruit=node:GetAttribute(key)
+			if type(fruit)=="string" and fruitNameSet[fruit:lower()] then return true end
+		end
+		if fruitNameSet[node.Name:lower()] or node.Name:lower()=="fruit" then return true end
+		node=node.Parent
+	end
+	return false
+end
+local lastUnknownPromptLog = 0
+local trackedPrompts
+local function getNearestPrompt(radius, refresh)
+	local nearest,nearestPos,unknown = nil,nil,nil
+	local shortestDist = radius
+	local candidates=trackedPrompts
+	if not candidates or refresh then
+		candidates={}
+		for _, obj in ipairs(workspace:GetDescendants()) do
+			if obj:IsA("ProximityPrompt") then candidates[obj]=true end
+		end
+		if trackedPrompts then trackedPrompts=candidates end
+	end
+	for obj in pairs(candidates) do
+		if obj.Enabled and obj.Parent then
+			local parent = obj.Parent
+			local pos
+			if parent:IsA("BasePart") then pos = parent.Position
+			elseif parent:IsA("Model") then pos = parent:GetPivot().Position
+			elseif parent:IsA("Attachment") then pos = parent.WorldPosition end
+			if pos and rootPart and rootPart.Parent then
+				local dist = (pos-rootPart.Position).Magnitude
+				if dist < shortestDist then
+					if looksLikeFruit(obj) then
+						shortestDist=dist;nearest=obj;nearestPos=pos
+					elseif not unknown then unknown=obj end
+				end
+			end
+		end
+	end
+	if not nearest and unknown and tick()-lastUnknownPromptLog>15 then
+		lastUnknownPromptLog=tick()
+		print("[TREE] Неизвестная кнопка:",unknown.ActionText,unknown.ObjectText,unknown.Parent and unknown.Parent.Name)
+	end
+	return nearest,nearestPos
+end
+local function securedSnapshot()
+	local seen={}
+	for _,container in ipairs({player:FindFirstChildOfClass("Backpack") or player,player.Character or player}) do
+		for _,tool in ipairs(container:GetChildren()) do
+			if tool:IsA("Tool") and tool:GetAttribute("Fruit") and tool:GetAttribute("Secured")==true then seen[tool]=true end
+		end
+	end
+	return seen
+end
+local function hasNewSecured(before)
+	for tool in pairs(securedSnapshot()) do
+		if not before[tool] then return true end
+	end
+	return false
+end
+
+local function pressEOnPrompt(prompt)
+	if not prompt or not prompt.Enabled then return false end
+	local holdTime=math.max(prompt.HoldDuration or 0,0.1)+0.15
+	VirtualInputManager:SendKeyEvent(true,Enum.KeyCode.E,false,game)
+	task.wait(holdTime)
+	VirtualInputManager:SendKeyEvent(false,Enum.KeyCode.E,false,game)
+	return true
+end
+
+local function chopDurationFor(treePos)
+	for _, position in ipairs(ZONES["Зона 29"]) do
+		if position == treePos then return ZONE_29_CHOP_DURATION end
+	end
+	return CHOP_DURATION
+end
+-- The client exposes these attributes on the tree model (observed in the supplied log).
+local function findObservedTree(treePos)
+	local zoneNumber,zonePositions
+	for key, positions in pairs(ZONES) do
+		for _,pos in ipairs(positions) do
+			if pos==treePos then zoneNumber=key:match("(%d+)$");zonePositions=positions;break end
+		end
+		if zoneNumber then break end
+	end
+	if not zoneNumber then return nil end
+	local lobby=workspace:FindFirstChild("Lobby")
+	local treeZones=lobby and lobby:FindFirstChild("TreeZones")
+	local zone=treeZones and treeZones:FindFirstChild("Zone"..zoneNumber)
+	local folder=zone and zone:FindFirstChild("Trees")
+	local nearest,best=nil,28
+	local function distance(p,q)
+		return math.sqrt((p.X-q.X)^2+(p.Z-q.Z)^2)
+	end
+	local function consider(model)
+		if not model:IsA("Model") and not model:IsA("BasePart") then return end
+		local treeId=model:GetAttribute("TreeId")
+		local health=model:GetAttribute("Health")
+		local max=model:GetAttribute("MaxHealth")
+		local state=model:GetAttribute("State")
+		if not (type(health)=="number" and type(max)=="number") and not (treeId~=nil and state=="Standing") then return end
+		if state~=nil and state~="Standing" then return end
+		if type(health)=="number" and health<=0 then return end
+		local hitbox=model:FindFirstChild("Hitbox",true)
+		local p
+		if hitbox and hitbox:IsA("BasePart") then p=hitbox.Position
+		elseif model:IsA("BasePart") then p=model.Position
+		else p=model:GetPivot().Position end
+		local d=distance(p,treePos)
+		if d>=best then return end
+		-- A neighboring tree belongs to its own route point, not this one.
+		for _,other in ipairs(zonePositions) do
+			if other~=treePos and distance(p,other)+1<d then return end
+		end
+		nearest,best=model,d
+	end
+	local container=folder or zone
+	if container then
+		for _,obj in ipairs(container:GetDescendants()) do consider(obj) end
+	end
+	if not nearest then
+		-- Local spatial query also works when the model path or grouping changes.
+		local overlap=OverlapParams.new()
+		overlap.FilterType=Enum.RaycastFilterType.Exclude
+		overlap.FilterDescendantsInstances={character}
+		local seen={}
+		for _,part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(treePos),Vector3.new(56,60,56),overlap)) do
+			local node=part
+			while node and node~=workspace and not seen[node] do
+				seen[node]=true
+				local z=node:GetAttribute("Zone")
+				if z==nil or tostring(z)==zoneNumber then consider(node) end
+				node=node.Parent
+			end
+		end
+	end
+	return nearest,folder
+end
+local function readTreeProgress(model, initialId)
+	if not model or not model.Parent then return "broken" end
+	local id=model:GetAttribute("TreeId")
+	if initialId~=nil and id~=nil and id~=initialId then return "broken" end
+	local state=model:GetAttribute("State")
+	local health=model:GetAttribute("Health")
+	local max=model:GetAttribute("MaxHealth")
+	if state~=nil and state~="Standing" then return "broken" end
+	if type(health)=="number" and health==health and health<=0 then return "broken",100 end
+	if type(health)=="number" and type(max)=="number" and health==health and max==max and health<math.huge and max>0 and max<math.huge then
+		return "standing",math.max(0,math.min(100,(1-health/max)*100)),health
+	end
+	return "unknown"
+end
+-- Return a reason and the exact fruit prompt when one appears during chopping.
+local function chopTree(treePos, routeGeneration, deadline)
+	local model=findObservedTree(treePos)
+	if not model then
+		local retryUntil=math.min(deadline,tick()+EMPTY_RECHECK_TIME)
+		while not model and tick()<retryUntil and farmRunning and not routeStale(routeGeneration) do
+			local p,pos=getNearestPrompt(FRUIT_SCAN_RADIUS)
+			if p then return "fruit",p,pos end
+			task.wait(0.2)
+			model=findObservedTree(treePos)
+		end
+		if not model then
+			statusLabel.Text="Статус: Дерево не найдено · пропуск"
+			print("[TREE] Tree not detected at",treePos)
+			return "empty"
+		end
+	end
+	local initialId=model:GetAttribute("TreeId")
+	local tracked,_,lastHealth=readTreeProgress(model,initialId)
+	if tracked=="broken" then return "empty" end
+	local smart=tracked=="standing"
+	local oldAnchored = rootPart.Anchored
+	rootPart.AssemblyLinearVelocity = Vector3.zero
+	rootPart.AssemblyAngularVelocity = Vector3.zero
+	rootPart.Anchored = true
+
+	local tool = equipAxeSlot1()
+	if not tool then
+		rootPart.Anchored = oldAnchored
+		statusLabel.Text = "Статус: Топор не найден"
+		return "skip"
+	end
+
+	local lookTarget = Vector3.new(treePos.X, rootPart.Position.Y, treePos.Z)
+	if (lookTarget - rootPart.Position).Magnitude > 0.1 then
+		rootPart.CFrame = CFrame.lookAt(rootPart.Position, lookTarget)
+	end
+
+	local viewportSize = workspace.CurrentCamera.ViewportSize
+	local centerX, centerY = viewportSize.X / 2, viewportSize.Y / 2
+	local startTime = tick()
+	local endTime = smart and deadline or math.min(deadline,startTime + chopDurationFor(treePos))
+	local lastDamageAt=startTime
+	local reason,foundPrompt,foundPos="timeout",nil,nil
+	while tick() < endTime and farmRunning and not routeStale(routeGeneration) do
+		foundPrompt,foundPos=getNearestPrompt(FRUIT_SCAN_RADIUS)
+		if foundPrompt then
+			reason="fruit"
+			statusLabel.Text="Статус: Фрукт появился · прекращаю рубку"
+			break
+		end
+		local state,progress,health=readTreeProgress(model,initialId)
+		if state=="broken" then
+			reason="broken"
+			statusLabel.Text="Статус: Дерево срублено"
+			break
+		end
+		if health then
+			if not lastHealth or health<lastHealth then lastDamageAt=tick() end
+			lastHealth=health
+			if tick()-lastDamageAt>=NO_DAMAGE_LIMIT then
+				reason="no_damage"
+				statusLabel.Text="Статус: Нет урона 4 сек · пропуск"
+				break
+			end
+		elseif lastHealth then
+			lastHealth=nil
+			lastDamageAt=tick()
+		end
+		if progress then
+			statusLabel.Text=string.format("Статус: Срублено %.0f%%",progress)
+		end
+
+		tool:Activate()
+		VirtualInputManager:SendMouseButtonEvent(centerX, centerY, 0, true, game, 1)
+		task.wait(0.05)
+		VirtualInputManager:SendMouseButtonEvent(centerX, centerY, 0, false, game, 1)
+		task.wait(0.15)
+	end
+
+	if rootPart and rootPart.Parent then
+		rootPart.AssemblyLinearVelocity = Vector3.zero
+		rootPart.Anchored = oldAnchored
+	end
+	return reason,foundPrompt,foundPos
+end
+
+-- One pickup attempt per trip. A remote/input success is not a collected fruit.
+local function collectFruit(routeGeneration, preferred, preferredPos, deadline)
+	deadline=deadline or (tick()+FRUIT_SEARCH_TIME)
+	while farmRunning and not routeStale(routeGeneration) and tick() < deadline do
+		local prompt,pos
+		if preferred then prompt,pos=preferred,preferredPos;preferred=nil
+		else prompt,pos=getNearestPrompt(FRUIT_SCAN_RADIUS) end
+		if prompt and pos then
+			respawn.phase="pickupApproach"
+			statusLabel.Text = "Статус: Иду к лежащему фрукту"
+			moveTo(pos,TREE_HEIGHT_OFFSET)
+			respawn.phase="idle"
+			task.wait(0.2)
+			if not farmRunning or routeStale(routeGeneration) then return false end
+			if prompt.Parent and prompt.Enabled and rootPart and (rootPart.Position-pos).Magnitude<=prompt.MaxActivationDistance+1 then
+				statusLabel.Text = "Статус: Забираю один фрукт"
+				deliveryCheckActive=true
+				local before=securedSnapshot()
+				pressEOnPrompt(prompt)
+				task.wait(WAIT_AFTER_COLLECT)
+				-- Always return after the one attempt, even if acknowledgement is uncertain.
+				return true,before
+			end
+		else
+			task.wait(0.25)
+		end
+	end
+	return false
+end
+local function startFarmLoop()
+	if farmLoopActive then return end
+	farmLoopActive = true
+	respawn.generation=0;respawn.readyAt=0;respawn.last=nil;respawn.phase="idle"
+	observeRespawn()
+	task.spawn(function()
+		while farmLoopActive and farmRunning do
+			pcall(observeRespawn)
+			task.wait(0.5)
+		end
+	end)
+	task.spawn(function()
+		local promptAdded,promptRemoving
+		local ok,err=pcall(function()
+			trackedPrompts={}
+			promptAdded=workspace.DescendantAdded:Connect(function(obj)
+				if trackedPrompts and obj:IsA("ProximityPrompt") then trackedPrompts[obj]=true end
+			end)
+			promptRemoving=workspace.DescendantRemoving:Connect(function(obj)
+				if trackedPrompts then trackedPrompts[obj]=nil end
+			end)
+			for _,obj in ipairs(workspace:GetDescendants()) do
+				if obj:IsA("ProximityPrompt") then trackedPrompts[obj]=true end
+			end
+			statusLabel.Text = "Статус: Сначала в безопасную зону"
+			if not goSafe() then return end
+			local repeatGeneration
+			while farmRunning and waitAfterReset() do
+				local retryRoute=false
+				local trees=getTargetTrees()
+				local routeGeneration=respawn.generation
+				for i,treePos in ipairs(trees) do
+					if not farmRunning or routeStale(routeGeneration) then break end
+					respawn.phase="approach"
+					statusLabel.Text="Статус: Иду к дереву "..i.."/"..#trees
+					moveTo(treePos,TREE_HEIGHT_OFFSET)
+					respawn.phase="idle"
+					task.wait(0.3)
+					if not farmRunning or routeStale(routeGeneration) then break end
+					local deadline=tick()+SMART_CHOP_LIMIT
+					local prompt,pos=getNearestPrompt(FRUIT_SCAN_RADIUS)
+					local reason="fruit"
+					if not prompt then
+						statusLabel.Text="Статус: Ломаю дерево "..i.."/"..#trees
+						reason,prompt,pos=chopTree(treePos,routeGeneration,deadline)
+					end
+					if not farmRunning or routeStale(routeGeneration) then break end
+					-- A final check catches drops from other players or a last-moment hit.
+					if not prompt then prompt,pos=getNearestPrompt(FRUIT_SCAN_RADIUS,true) end
+					if not prompt and (reason=="empty" or reason=="no_damage" or reason=="skip") then
+						if reason=="empty" then retryRoute=true end
+						statusLabel.Text="Статус: Кнопка подбора не найдена · дальше"
+						continue
+					end
+					if not prompt and tick()>=deadline then continue end
+					statusLabel.Text="Статус: Ищу выпавший фрукт"
+					local fruitDeadline=math.min(deadline,tick()+FRUIT_SEARCH_TIME)
+					if prompt then fruitDeadline=math.max(fruitDeadline,tick()+0.3) end
+					local attempted,before=collectFruit(routeGeneration,prompt,pos,fruitDeadline)
+					if attempted and farmRunning then
+						statusLabel.Text="Статус: Несу один фрукт в безопасность"
+						if not goSafe() then deliveryCheckActive=false;return end
+						local deadline=tick()+DELIVERY_CONFIRM_TIME
+						local delivered=hasNewSecured(before)
+						while farmRunning and not delivered and tick()<deadline do
+							task.wait(0.25)
+							delivered=hasNewSecured(before)
+						end
+						deliveryCheckActive=false
+						statusLabel.Text=delivered and "Статус: Фрукт получен" or "Статус: Сбор не подтвержден"
+						print("[TREE]",delivered and "Fruit secured" or "Fruit not confirmed")
+						retryRoute=true
+						task.wait(CYCLE_DELAY)
+					end
+				end
+				if not farmRunning then break end
+				if respawn.generation==routeGeneration then
+					if retryRoute and repeatGeneration~=routeGeneration and not routeStale(routeGeneration) then
+						repeatGeneration=routeGeneration
+						statusLabel.Text="Статус: Повторная проверка деревьев и плодов"
+						print("[TREE] Rechecking route before waiting")
+						continue
+					end
+					if respawn.last and respawn.last<=7 then statusLabel.Text="Статус: До обновления мало времени — возвращаюсь" end
+					if not waitForTreesRespawn(routeGeneration) then return end
+				else
+					statusLabel.Text="Статус: Деревья обновились — возвращаюсь"
+					if not goSafe() then return end
+					if not waitAfterReset() then return end
+				end
+			end
+		end)
+		if promptAdded then promptAdded:Disconnect() end
+		if promptRemoving then promptRemoving:Disconnect() end
+		trackedPrompts=nil
+		deliveryCheckActive=false
+		farmRunning=false
+		uiTheme.treeFarmActive=false
+		farmLoopActive=false
+		respawn.phase="idle"
+		if screenGui.Parent then
+			toggleBtn.Text="ЗАПУСТИТЬ ФАРМ"
+			toggleBtn.BackgroundColor3=Color3.fromRGB(50,160,85)
+			statusLabel.Text=ok and "Статус: Остановлен" or "Статус: Ошибка · см. консоль"
+		end
+		if not ok then warn("[TREE]",err) end
+	end)
+end
+
+-- ================= СОБЫТИЯ КНОПОК =================
+toggleBtn.MouseButton1Click:Connect(function()
+	if not farmRunning and farmLoopActive then return end
+	if not farmRunning and farmEnabled then
+		statusLabel.Text = "Выключи тренировочный автофарм DM"
+		return
+	end
+	farmRunning = not farmRunning
+	uiTheme.treeFarmActive = farmRunning
+
+	if farmRunning then
+		toggleBtn.Text = "ОСТАНОВИТЬ ФАРМ"
+		toggleBtn.BackgroundColor3 = Color3.fromRGB(200, 65, 65)
+		startFarmLoop()
+	else
+		cancelMovement()
+		toggleBtn.Text = "ЗАПУСТИТЬ ФАРМ"
+		toggleBtn.BackgroundColor3 = Color3.fromRGB(50, 160, 85)
+		statusLabel.Text = "Статус: Остановка..."
+	end
+end)
+
+modeBtn.MouseButton1Click:Connect(function()
+	moveMode = (moveMode % 3) + 1
+	if moveMode == 1 then
+		modeBtn.Text = "Режим: Постепенный ТП"
+	elseif moveMode == 2 then
+		modeBtn.Text = "Режим: Полет (Tween)"
+	else
+		modeBtn.Text = "Режим: Мгновенный ТП"
+	end
+end)
+
+safeBtn.MouseButton1Click:Connect(function()
+	statusLabel.Text = "Статус: ТП на базу"
+	task.spawn(moveTo, SAFE_ZONE)
+end)
+
+z26Btn.MouseButton1Click:Connect(function()
+	statusLabel.Text = "Статус: ТП в Зону 26"
+	task.spawn(moveTo, ZONES["Зона 26"][1])
+end)
+
+z27Btn.MouseButton1Click:Connect(function()
+	statusLabel.Text = "Статус: ТП в Зону 27"
+	task.spawn(moveTo, ZONES["Зона 27"][1])
+end)
+
+z28Btn.MouseButton1Click:Connect(function()
+	statusLabel.Text = "Статус: ТП в Зону 28"
+	task.spawn(moveTo, ZONES["Зона 28"][1])
+end)
+
+z29Btn.MouseButton1Click:Connect(function()
+	statusLabel.Text = "Статус: ТП в Зону 29"
+	task.spawn(moveTo, ZONES["Зона 29"][1])
+end)
+
+local closed = false
+local function closeTree()
+	if closed then return end
+	closed = true
+	uiTheme.treeFarmActive = false
+	farmRunning = false
+	saleEnabled = false
+	cancelMovement()
+	dragConnection:Disconnect()
+	characterConnection:Disconnect()
+	if uiTheme.treeFarmClose == closeTree then uiTheme.treeFarmClose = nil end
+	if screenGui.Parent then screenGui:Destroy() end
+end
+uiTheme.treeFarmClose = closeTree
+screenGui.Destroying:Connect(closeTree)
+closeBtn.Activated:Connect(closeTree)
+
+-- Single sales worker; only secured, selected fruits from the backpack.
+local tracked = {}
+local pendingSale
+local recent = setmetatable({}, {__mode = "k"})
+local nextCancel = 0
+local saleNextAt = 0
+local function saleRequest(...)
+	if closed or not alive or not saleEnabled or deliveryCheckActive or running or busy or activeSaleWorkers>0 or uiTheme.findBusy or env.DanzlerMarketPending or player:GetAttribute("MarketPending") then
+		return nil, "LocalBusy"
+	end
+	local token = {}
+	env.DanzlerMarketPending = token
+	local ok, reply = pcall(function(...) return market:InvokeServer(...) end,...)
+	if env.DanzlerMarketPending == token then env.DanzlerMarketPending = nil end
+	if ok and type(reply) == "table" then
+		if reply.code=="Later" or reply.code=="Busy" then
+			local delay=tonumber(reply.retryAfter or reply.wait) or 5
+			if delay~=delay or delay==math.huge then delay=5 end
+			saleNextAt = os.clock()+math.max(5,delay)
+		end
+		return reply, reply.code
+	end
+	return nil, "Unconfirmed"
+end
+local function eligibleFruit(tool, bag)
+	return tool.Parent == bag and tool:IsA("Tool") and saleChosen[tool:GetAttribute("Fruit")] == true
+		and tool:GetAttribute("Secured") == true and tool:GetAttribute("Locked") ~= true
+		and tool:GetAttribute("GiantEggId") == nil and tool:GetAttribute("Mutation") ~= "Gingerbread"
+end
+local function matches(l, item)
+	return l.Item and l.Item.Kind == "Fruit" and l.Currency == "Points" and l.Price == 10
+		and l.Item.Name == item.name and (l.Item.Mutation or "Normal") == item.mutation
+		and (tonumber(l.Item.Giant) or 0) == item.giant
+end
+local function stopSale(reason)
+	saleEnabled = false
+	saleButton.Text = "Продажа 10 P: ВЫКЛ"
+	saleButton.BackgroundColor3 = Color3.fromRGB(55,52,71)
+	saleStatus.Text = reason
+end
+local function saleTick()
+	if deliveryCheckActive then saleStatus.Text="Жду сдачу фрукта";return end
+	if os.clock()<saleNextAt then saleStatus.Text="Продажа: пауза сервера";return end
+	if running or busy or activeSaleWorkers>0 or uiTheme.findBusy or env.DanzlerMarketPending or player:GetAttribute("MarketPending") then
+		saleStatus.Text = "Продажа: жду освобождения рынка"
+		return
+	end
+	local bag = player:FindFirstChildOfClass("Backpack")
+	if not bag then return end
+	local mine, code = saleRequest("mine",true)
+	if not mine or not mine.ok or type(mine.listings)~="table" then
+		saleStatus.Text = "Рынок: " .. tostring(code)
+		return
+	end
+	if mine.pending==true then saleStatus.Text="Рынок завершает операцию";return end
+	local now = os.clock()
+	local byId = {}
+	for _, l in ipairs(mine.listings) do
+		if type(l.Id)=="string" then byId[l.Id] = l end
+	end
+	if pendingSale then
+		local id, count = nil, 0
+		for k,l in pairs(byId) do
+			if not pendingSale.previous[k] and matches(l,pendingSale) then id=k;count=count+1 end
+		end
+		if count == 1 then
+			tracked[id] = {item=pendingSale,waitingSince=nil}
+			pendingSale = nil
+		elseif count>1 or now-pendingSale.at>25 then
+			pendingSale = nil
+			stopSale("Лот не удалось однозначно подтвердить")
+			return
+		else
+			saleStatus.Text = "Жду подтверждение объявления"
+			return
+		end
+	end
+	for id,r in pairs(tracked) do
+		local l = byId[id]
+		if not l or not matches(l,r.item) then tracked[id]=nil
+		elseif l.Step=="Open" and l.Shown==false and (tonumber(l.Ahead) or 0)==0 then
+			r.waitingSince = r.waitingSince or now
+		else r.waitingSince=nil end
+	end
+	local balance = player:GetAttribute("TimePoints")
+	if type(balance)~="number" or balance<1 then saleStatus.Text="Недостаточно P на комиссию";return end
+	if now>=nextCancel then
+		for id,r in pairs(tracked) do
+			if r.waitingSince and now-r.waitingSince>=60 and saleChosen[r.item.name] then
+				local reply, why = saleRequest("cancel",id)
+				nextCancel = now+60
+				if why=="Returned" or why=="Sold" then tracked[id]=nil
+				elseif why=="Unconfirmed" then stopSale("Снятие не подтверждено; проверь рынок") end
+				saleStatus.Text = "Waiting: " .. tostring(why)
+				return
+			end
+		end
+	end
+	if #mine.listings>=10 then saleStatus.Text="Слоты 10/10 · жду освобождения";return end
+	local candidate
+	for _,tool in ipairs(bag:GetChildren()) do
+		if eligibleFruit(tool,bag) and (not recent[tool] or now-recent[tool]>=20) then
+			candidate=tool;break
+		end
+	end
+	if not candidate then saleStatus.Text="Жду выбранные фрукты";return end
+	local item = {name=candidate:GetAttribute("Fruit"),mutation=candidate:GetAttribute("Mutation") or "Normal",giant=tonumber(candidate:GetAttribute("Giant")) or 0,at=now,previous={}}
+	for id in pairs(byId) do item.previous[id]=true end
+	if not eligibleFruit(candidate,bag) then return end
+	recent[candidate]=now
+	local reply,why=saleRequest("sell",candidate,"Fruit","Points",10)
+	if why=="Listed" then
+		pendingSale=item
+		saleStatus.Text="Выставлено: " .. item.name .. " · 10 P"
+	elseif why=="Unconfirmed" then
+		stopSale("Ответ не подтвержден; проверь инвентарь")
+	else
+		saleStatus.Text="Продажа: " .. tostring(why)
+	end
+end
+task.spawn(function()
+	while not closed and alive do
+		if saleEnabled then
+			local ok,err=pcall(saleTick)
+			if not ok then stopSale("Ошибка продажи: " .. tostring(err)) end
+		end
+		task.wait(saleEnabled and 4 or 0.5)
+	end
+end)
+
+end
+
+function uiTheme.setupTreeTab()
+uiTheme.treeTab = incomeButton(panel,"Рубка",420,76,66,31)
+for i,b in ipairs({petTab,extraButtons.Egg,extraButtons.Fruit,resaleTab,settingsTab,uiTheme.findTab,uiTheme.treeTab}) do
+    b.Position=UDim2.fromOffset(10+(i-1)*69,76)
+    b.Size=UDim2.fromOffset(66,31)
+    b.TextSize=11
+end
+on(uiTheme.treeTab.Activated,uiTheme.openTreeFarm)
+end
+uiTheme.setupTreeTab()
